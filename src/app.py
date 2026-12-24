@@ -5525,7 +5525,7 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.get("/analytics")
     @role_required("admin", "sysadmin", "logistics")
     def analytics_page():
-        """数据分析页面；10 秒局部刷新且保留筛选（FR-11、AC-11-01—06）。"""
+        """数据分析页面；按 P-14 局部刷新且保留筛选（FR-11、AC-11-01—06）。"""
         conn = db.get_db()
         if g.user["role"] == "admin":
             rooms = get_admin_rooms(conn, int(g.user["id"]))
@@ -5535,6 +5535,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         return render_template(
             "analytics.html",
             rooms=rooms,
+            refresh_seconds=db.get_rule_int(conn, "data_refresh_seconds"),
             default_date_from=(today - timedelta(days=6)).isoformat(),
             default_date_to=today.isoformat(),
         )

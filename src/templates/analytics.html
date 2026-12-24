@@ -5,7 +5,7 @@
   <div class="section-lead">
     <div>
       <h2>数据分析</h2>
-      <p class="note">页面每 10 秒局部刷新图表与统计数值，不整页重载；刷新时保留日期/自习室筛选、滚动位置和已展开详情。</p>
+      <p class="note">页面每 <span id="refresh-label">{{ refresh_seconds }} 秒局部刷新</span>图表与统计数值，保留日期、自习室筛选、滚动位置和已展开详情。</p>
     </div>
     <span class="note" id="analytics-updated">尚未加载</span>
   </div>
@@ -66,7 +66,7 @@
 <script>
 (function () {
   "use strict";
-  var refreshMs = 10000;
+  var refreshMs = {{ refresh_seconds * 1000 }};
   function el(id) { return document.getElementById(id); }
   function esc(value) {
     return String(value == null ? "" : value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -135,6 +135,13 @@
     container.innerHTML = svg;
   }
   function render(data) {
+    var interval = data.charts.refresh_seconds * 1000;
+    if (interval !== refreshMs) {
+      clearInterval(timer);
+      refreshMs = interval;
+      timer = setInterval(refresh, refreshMs);
+      el("refresh-label").textContent = data.charts.refresh_seconds + " 秒局部刷新";
+    }
     var s = data.stats;
     el("stat-free").textContent = s.current_free_seats;
     el("stat-occupied").textContent = s.current_occupied_seats;
@@ -162,12 +169,17 @@
     return params;
   }
   var expired = false;
+  var pending = false;
+  var queryVersion = 0;
   function refresh(manual) {
+    if (expired || (pending && !manual)) { return; }
+    pending = true;
+    var version = ++queryVersion;
     var headers = {"Accept": "application/json"};
     if (!manual) { headers["X-Auto-Refresh"] = "1"; }
     fetch("/api/analytics?" + currentQuery().toString(), {headers: headers})
       .then(function (response) {
-        if (expired) { return; }
+        if (expired || version !== queryVersion) { return; }
         if (response.status === 401) {
           expired = true;
           clearInterval(timer);
@@ -179,12 +191,14 @@
         }
         return response.json().then(function (body) { return {ok: response.ok, body: body}; });
       }).then(function (result) {
-        if (expired) { return; }
+        if (expired || version !== queryVersion) { return; }
         if (!result.ok) { msg("bad", result.body.error.message); return; }
         el("analytics-message").innerHTML = "";
         render(result.body);
       }).catch(function () {
-        if (!expired) { msg("bad", "统计数据加载失败，请稍后重试。"); }
+        if (!expired && version === queryVersion) { msg("bad", "统计数据加载失败，请稍后重试。"); }
+      }).finally(function () {
+        if (version === queryVersion) { pending = false; }
       });
   }
   el("btn-query-analytics").addEventListener("click", function () { refresh(true); });
