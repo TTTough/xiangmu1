@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}管理工作台 · 智慧自习室{% endblock %}
+{% block content %}
+<section class="hero admin-hero">
+  <div>
+    <p class="eyebrow">R-02 自习室管理员工作台</p>
+    <h2>{{ current_user['name'] }}，管理入口</h2>
+    <p class="note">本版已完成登录、角色隔离与座位只读查询；下列管理能力按 Sprint 分批开放。</p>
+  </div>
+  <div class="hero-stat"><strong>{{ seat_count }}</strong><span>已登记座位</span></div>
+</section>
+
+<div class="grid-3" data-admin-menu>
+  <div class="action-card muted">
+    <span class="card-no">01</span>
+    <h3>座位资源维护</h3>
+    <p>维护自习室、区域、座位属性与停用状态（FR-02，Sprint 2）。</p>
+    <span class="badge">后续 Sprint</span>
+  </div>
+  <div class="action-card muted">
+    <span class="card-no">02</span>
+    <h3>实时座位视图</h3>
+    <p>按区域查看座位矩阵、当前使用者和预约时段（FR-07，Sprint 3）。</p>
+    <span class="badge">后续 Sprint</span>
+  </div>
+  <a class="action-card" href="{{ url_for('seats_page') }}">
+    <span class="card-no">03</span>
+    <h3>座位查询（已开放）</h3>
+    <p>以只读方式查询楼栋、区域、日期、时段和座位类型，确认座位状态。</p>
+    <span class="card-link">进入查询 →</span>
+  </a>
+  <div class="action-card muted">
+    <span class="card-no">04</span>
+    <h3>投诉处理</h3>
+    <p>受理、调查、反馈与关闭学生投诉（FR-09，后续 Sprint）。</p>
+    <span class="badge">后续 Sprint</span>
+  </div>
+  <div class="action-card muted">
+    <span class="card-no">05</span>
+    <h3>黑名单管理</h3>
+    <p>查询、提前解除与延期黑名单（FR-10，后续 Sprint）。</p>
+    <span class="badge">后续 Sprint</span>
+  </div>
+  <div class="action-card muted">
+    <span class="card-no">06</span>
+    <h3>手动违约登记</h3>
+    <p>现场违规处置与 V3 违约记录（FR-07，后续 Sprint）。</p>
+    <span class="badge">后续 Sprint</span>
+  </div>
+</div>
+
+<section class="panel">
+  <h2>服务端权限边界（AC-01-03）</h2>
+  <p class="note">学生直接请求管理端点时，服务端返回 403 并保持数据不变。前端隐藏菜单不作为权限依据（BR-21、NFR-07）。</p>
+</section>
+{% endblock %}
