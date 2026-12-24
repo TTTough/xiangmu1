@@ -161,21 +161,37 @@
     if (el("f-room").value) { params.set("room_id", el("f-room").value); }
     return params;
   }
-  function refresh() {
-    fetch("/api/analytics?" + currentQuery().toString(), {headers: {"Accept": "application/json"}})
+  var expired = false;
+  function refresh(manual) {
+    var headers = {"Accept": "application/json"};
+    if (!manual) { headers["X-Auto-Refresh"] = "1"; }
+    fetch("/api/analytics?" + currentQuery().toString(), {headers: headers})
       .then(function (response) {
+        if (expired) { return; }
+        if (response.status === 401) {
+          expired = true;
+          clearInterval(timer);
+          document.querySelector("main").innerHTML =
+            '<p class="msg bad">会话已失效，请<a href="{{ url_for('login') }}">重新登录</a>。</p>';
+          document.querySelector("header .who").remove();
+          document.querySelector("nav").remove();
+          return;
+        }
         return response.json().then(function (body) { return {ok: response.ok, body: body}; });
       }).then(function (result) {
+        if (expired) { return; }
         if (!result.ok) { msg("bad", result.body.error.message); return; }
         el("analytics-message").innerHTML = "";
         render(result.body);
-      }).catch(function () { msg("bad", "统计数据加载失败，请稍后重试。"); });
+      }).catch(function () {
+        if (!expired) { msg("bad", "统计数据加载失败，请稍后重试。"); }
+      });
   }
-  el("btn-query-analytics").addEventListener("click", refresh);
+  el("btn-query-analytics").addEventListener("click", function () { refresh(true); });
   el("btn-export-analytics").addEventListener("click", function () {
     window.open("/api/analytics/export?" + currentQuery().toString(), "_blank");
   });
-  setInterval(refresh, refreshMs);
+  var timer = setInterval(refresh, refreshMs);
   refresh();
 })();
 </script>
