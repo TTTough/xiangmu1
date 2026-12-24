@@ -1,0 +1,2505 @@
+"""智慧自习室预约与管理系统 v0.2 — Sprint 2 应用入口。
+
+Sprint 1：FR-01 登录与会话、FR-03 预约主链路、FR-04 取消预约、FR-06 座位查询。
+Sprint 2：FR-04 签到/签退、FR-05 自动违约与申诉、FR-10 黑名单与信用状态。
+所有权限和业务规则均在服务端校验（BR-21、NFR-07）。
+"""
+from __future__ import annotations
+
+import math
+import sqlite3
+import threading
+import time as time_module
+import uuid
+from datetime import date as date_cls
+from datetime import datetime, time as time_cls, timedelta
+from functools import wraps
+from pathlib import Path
+
+from flask import (
+    Flask,
+    flash,
+    g,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from werkzeug.security import check_password_hash
+
+import db
+from config import Config, ROLE_LABELS
+from seed import seed_database
+
+ACTIVE_STATUSES = ("待生效", "待签到", "使用中")
+CHECKIN_METHODS = ("二维码", "座位编号")
+SYSTEM_ACTOR_NAME = "系统定时任务"
+SYSTEM_ACTOR_ROLE = "系统"
+HOME_ENDPOINT = {"student": "student_home", "admin": "admin_home"}
+
+
+class ApiError(Exception):
+    """可安全展示给调用方的业务/权限错误（NFR-17）。"""
+
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def wants_json() -> bool:
+    return (
+        request.path.startswith("/api/")
+        or request.is_json
+        or request.accept_mimetypes.best == "application/json"
+    )
+
+
+def get_now() -> datetime:
+    """统一服务端时钟；测试通过 NOW_PROVIDER 注入假时间（NFR-18）。"""
+    from flask import current_app
+
+    provider = current_app.config.get("NOW_PROVIDER")
+    value = provider() if provider else datetime.now()
+    return value.replace(microsecond=0)
+
+
+def fmt_dt(value: datetime) -> str:
+    return value.replace(microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_dt(value: str) -> datetime:
+    return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+
+
+def parse_date(value: str) -> date_cls:
+    return datetime.strptime(value, "%Y-%m-%d").date()
+
+
+def parse_hm(value: str) -> time_cls:
+    normalized = str(value).strip()
+    if len(normalized) == 5 and normalized[2] == ":":
+        try:
+            return datetime.strptime(normalized, "%H:%M").time()
+        except ValueError:
+            pass
+    raise ValueError("时间格式应为 HH:MM")
+
+
+def hm_text(value: time_cls) -> str:
+    return value.strftime("%H:%M")
+
+
+def combine(date_text: str, time_text: time_cls) -> datetime:
+    return datetime.combine(parse_date(date_text), time_text)
+
+
+def minutes_between(start: time_cls, end: time_cls) -> int:
+    return int((datetime.combine(date_cls.min, end) - datetime.combine(date_cls.min, start)).total_seconds() // 60)
+
+
+def minutes_until(now: datetime, future: datetime) -> int:
+    return max(0, math.ceil((future - now).total_seconds() / 60))
+
+
+def public_user(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "student_no": row["student_no"],
+        "name": row["name"],
+        "department": row["department"],
+        "role": row["role"],
+        "role_label": ROLE_LABELS.get(row["role"], row["role"]),
+        "account_status": row["account_status"],
+        "failed_login_count": row["failed_login_count"],
+        "locked_until": row["locked_until"],
+        "blacklist_until": row["blacklist_until"],
+        "effective_violation_count": row["effective_violation_count"],
+    }
+
+
+def role_label(role: str) -> str:
+    return ROLE_LABELS.get(role, role)
+
+
+def _unauthorized(message: str = "请先登录后再访问"):
+    if wants_json():
+        return jsonify({"error": {"code": "UNAUTHORIZED", "message": message}}), 401
+    flash(message, "error")
+    return redirect(url_for("login", next=request.path))
+
+
+def _forbidden(message: str):
+    if wants_json():
+        return jsonify({"error": {"code": "FORBIDDEN", "message": message}}), 403
+    return (
+        render_template(
+            "error.html",
+            status_code=403,
+            title="越权访问",
+            message=message,
+        ),
+        403,
+    )
+
+
+def _session_authenticated():
+    """校验会话存在与空闲超时；成功时刷新活动时间。"""
+    if g.get("user") is None:
+        return _unauthorized()
+    last_active = session.get("last_active_at")
+    now = get_now()
+    idle_minutes = db.get_rule_int(db.get_db(), "session_idle_minutes")
+    if last_active:
+        try:
+            last_dt = datetime.fromisoformat(last_active)
+        except ValueError:
+            last_dt = None
+        if last_dt is not None and (now - last_dt).total_seconds() > idle_minutes * 60:
+            session.clear()
+            g.user = None
+            return _unauthorized(f"会话已因连续 {idle_minutes} 分钟无操作失效，请重新登录")
+    session["last_active_at"] = fmt_dt(now)
+    return None
+
+
+def login_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        failure = _session_authenticated()
+        if failure is not None:
+            return failure
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+def role_required(*roles):
+    def decorator(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            failure = _session_authenticated()
+            if failure is not None:
+                return failure
+            if g.user["role"] not in roles:
+                expected = "、".join(role_label(role) for role in roles)
+                return _forbidden(f"越权：该操作仅限 {expected}；本次请求未产生任何数据变更（BR-21）")
+            return view(*args, **kwargs)
+
+        return wrapped
+
+    return decorator
+
+
+def home_for_role(role: str) -> str:
+    return url_for(HOME_ENDPOINT.get(role, "student_home"))
+
+
+# ---------------------------------------------------------------------------
+# 认证：FR-01 / BR-25 / ST-32—ST-34
+# ---------------------------------------------------------------------------
+
+
+def authenticate_user(student_no: str, password: str, ip_address: str | None) -> dict:
+    """执行模拟 SSO 认证、锁定判定和登录审计。
+
+    对应 AC-01-01、AC-01-04；BR-25、ST-32、ST-33、ST-34。
+    锁定按账号判定，不影响已有预约与签到签退。
+    """
+    conn = db.get_db()
+    now = get_now()
+    now_s = fmt_dt(now)
+
+    with db.immediate_transaction(conn):
+        row = conn.execute(
+            "SELECT * FROM users WHERE student_no = ?", (student_no,)
+        ).fetchone()
+        if row is None:
+            db.write_audit(
+                conn,
+                actor_user_id=None,
+                actor_name=student_no,
+                actor_role="—",
+                action="登录",
+                target_type="账号",
+                target_id=student_no,
+                before=None,
+                after=None,
+                result="失败：账号不存在",
+                created_at=now_s,
+                ip_address=ip_address,
+            )
+            return {
+                "ok": False,
+                "status": 401,
+                "code": "INVALID_CREDENTIALS",
+                "message": "学号或密码错误",
+            }
+
+        uid = int(row["id"])
+        audit_role = role_label(row["role"])
+
+        # ST-34：锁定期内拒绝登录，提示剩余时间；不建立会话。
+        if row["account_status"] == "锁定":
+            locked_until = parse_dt(row["locked_until"]) if row["locked_until"] else None
+            if locked_until is not None and now < locked_until:
+                remaining = minutes_until(now, locked_until)
+                db.write_audit(
+                    conn,
+                    actor_user_id=uid,
+                    actor_name=row["name"],
+                    actor_role=audit_role,
+                    action="登录",
+                    target_type="账号",
+                    target_id=row["student_no"],
+                    before={"account_status": "锁定", "locked_until": row["locked_until"]},
+                    after={"account_status": "锁定", "locked_until": row["locked_until"]},
+                    result=f"拒绝：锁定中，剩余约 {remaining} 分钟",
+                    created_at=now_s,
+                    ip_address=ip_address,
+                )
+                return {
+                    "ok": False,
+                    "status": 423,
+                    "code": "ACCOUNT_LOCKED",
+                    "message": f"账号处于锁定期间，拒绝登录；剩余解锁时间约 {remaining} 分钟",
+                    "remaining_minutes": remaining,
+                    "locked_until": row["locked_until"],
+                }
+
+            # ST-33：锁定期满自动恢复，并恢复锁定前的账号状态（避免覆盖黑名单）。
+            restored = row["pre_lock_status"] or "正常"
+            previous_status = row["account_status"]
+            conn.execute(
+                """
+                UPDATE users
+                   SET account_status = ?, pre_lock_status = NULL, locked_until = NULL,
+                       failed_login_count = 0
+                 WHERE id = ?
+                """,
+                (restored, uid),
+            )
+            db.write_audit(
+                conn,
+                actor_user_id=uid,
+                actor_name=row["name"],
+                actor_role=audit_role,
+                action="账号自动解锁",
+                target_type="账号",
+                target_id=row["student_no"],
+                before={"account_status": previous_status, "failed_login_count": row["failed_login_count"]},
+                after={"account_status": restored, "failed_login_count": 0},
+                result="成功：锁定期限届满",
+                created_at=now_s,
+                ip_address=ip_address,
+            )
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+
+        if not check_password_hash(row["password_hash"], password):
+            failed_count = int(row["failed_login_count"]) + 1
+            threshold = db.get_rule_int(conn, "login_lock_threshold")
+            lock_minutes = db.get_rule_int(conn, "lock_duration_minutes")
+            before = {
+                "failed_login_count": row["failed_login_count"],
+                "account_status": row["account_status"],
+            }
+            if failed_count >= threshold:
+                previous_status = row["account_status"]
+                pre_lock_status = (
+                    previous_status if previous_status in ("正常", "黑名单") else "正常"
+                )
+                locked_until = now + timedelta(minutes=lock_minutes)
+                conn.execute(
+                    """
+                    UPDATE users
+                       SET account_status = '锁定', pre_lock_status = ?,
+                           failed_login_count = ?, locked_until = ?
+                     WHERE id = ?
+                    """,
+                    (pre_lock_status, failed_count, fmt_dt(locked_until), uid),
+                )
+                db.write_audit(
+                    conn,
+                    actor_user_id=uid,
+                    actor_name=row["name"],
+                    actor_role=audit_role,
+                    action="登录",
+                    target_type="账号",
+                    target_id=row["student_no"],
+                    before=before,
+                    after={
+                        "failed_login_count": failed_count,
+                        "account_status": "锁定",
+                        "locked_until": fmt_dt(locked_until),
+                    },
+                    result=f"失败：连续失败 {failed_count} 次，达到阈值，账号锁定",
+                    created_at=now_s,
+                    ip_address=ip_address,
+                )
+                return {
+                    "ok": False,
+                    "status": 423,
+                    "code": "ACCOUNT_LOCKED",
+                    "message": (
+                        f"凭证校验失败，连续失败次数达 {failed_count} 次（阈值 {threshold} 次），"
+                        f"账号转入「锁定」，自动解锁时间 {fmt_dt(locked_until)}"
+                    ),
+                    "remaining_minutes": lock_minutes,
+                    "locked_until": fmt_dt(locked_until),
+                }
+
+            conn.execute(
+                "UPDATE users SET failed_login_count = ? WHERE id = ?",
+                (failed_count, uid),
+            )
+            db.write_audit(
+                conn,
+                actor_user_id=uid,
+                actor_name=row["name"],
+                actor_role=audit_role,
+                action="登录",
+                target_type="账号",
+                target_id=row["student_no"],
+                before=before,
+                after={
+                    "failed_login_count": failed_count,
+                    "account_status": row["account_status"],
+                },
+                result=f"失败：凭证错误，累计 {failed_count} / {threshold}",
+                created_at=now_s,
+                ip_address=ip_address,
+            )
+            return {
+                "ok": False,
+                "status": 401,
+                "code": "INVALID_CREDENTIALS",
+                "message": (
+                    f"学号或密码错误；连续失败 {failed_count} / {threshold}，"
+                    "未达阈值时账号状态保持不变"
+                ),
+            }
+
+        # 成功登录：清零连续失败计数，锁定状态此前已按 ST-33 恢复。
+        db.write_audit(
+            conn,
+            actor_user_id=uid,
+            actor_name=row["name"],
+            actor_role=audit_role,
+            action="登录",
+            target_type="账号",
+            target_id=row["student_no"],
+            before={
+                "failed_login_count": row["failed_login_count"],
+                "account_status": row["account_status"],
+            },
+            after={"failed_login_count": 0, "account_status": row["account_status"]},
+            result="成功",
+            created_at=now_s,
+            ip_address=ip_address,
+        )
+        conn.execute(
+            "UPDATE users SET failed_login_count = 0, locked_until = NULL WHERE id = ?",
+            (uid,),
+        )
+        return {"ok": True, "user": public_user(row)}
+
+
+# ---------------------------------------------------------------------------
+# 座位查询：FR-06 / AC-06-01
+# ---------------------------------------------------------------------------
+
+
+def _optional_int_arg(name: str) -> int | None:
+    raw = request.args.get(name)
+    if raw in (None, ""):
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ApiError(400, "INVALID_FILTER", f"筛选参数 {name} 必须为整数")
+
+
+def _free_time_ranges(
+    open_from: time_cls,
+    open_to: time_cls,
+    reservations: list[sqlite3.Row],
+) -> list[dict]:
+    """把某座位某日的空档拆成连续可预约区间。"""
+    cursor = open_from
+    result: list[dict] = []
+    for reservation in sorted(reservations, key=lambda item: item["start_time"]):
+        try:
+            start = parse_hm(reservation["start_time"])
+            end = parse_hm(reservation["end_time"])
+        except ValueError:
+            continue
+        if end <= cursor:
+            continue
+        if start > cursor:
+            result.append({"start": hm_text(cursor), "end": hm_text(min(start, open_to))})
+        cursor = max(cursor, end)
+        if cursor >= open_to:
+            break
+    if cursor < open_to:
+        result.append({"start": hm_text(cursor), "end": hm_text(open_to)})
+    return [item for item in result if item["start"] < item["end"]]
+
+
+def query_seats(filters: dict) -> list[dict]:
+    """按楼栋、自习室、区域、日期、时段、座位类型查询座位（AC-06-01）。"""
+    conn = db.get_db()
+    clauses = ["1 = 1"]
+    params: list[object] = []
+    if filters.get("building"):
+        clauses.append("r.building = ?")
+        params.append(filters["building"])
+    if filters.get("room_id") is not None:
+        clauses.append("r.id = ?")
+        params.append(filters["room_id"])
+    if filters.get("zone_id") is not None:
+        clauses.append("z.id = ?")
+        params.append(filters["zone_id"])
+    if filters.get("zone_type"):
+        clauses.append("z.zone_type = ?")
+        params.append(filters["zone_type"])
+    if filters.get("seat_type"):
+        clauses.append("s.seat_type = ?")
+        params.append(filters["seat_type"])
+
+    rows = conn.execute(
+        f"""
+        SELECT s.*, z.name AS zone_name, z.zone_type AS zone_type,
+               z.code AS zone_code, z.sort_order AS zone_sort,
+               r.name AS room_name, r.building, r.floor, r.open_from, r.open_to,
+               r.status AS room_status
+          FROM seats s
+          JOIN zones z ON z.id = s.zone_id
+          JOIN rooms r ON r.id = s.room_id
+         WHERE {' AND '.join(clauses)}
+         ORDER BY r.building, r.name, z.sort_order, s.code
+        """,
+        params,
+    ).fetchall()
+
+    reservations_by_seat: dict[int, list[sqlite3.Row]] = {}
+    if filters.get("date"):
+        for reservation in conn.execute(
+            """
+            SELECT seat_id, start_time, end_time
+              FROM reservations
+             WHERE reservation_date = ?
+               AND status IN ('待生效', '待签到', '使用中')
+             ORDER BY start_time
+            """,
+            (filters["date"],),
+        ).fetchall():
+            reservations_by_seat.setdefault(int(reservation["seat_id"]), []).append(reservation)
+
+    slot_start = filters.get("start_time")
+    slot_end = filters.get("end_time")
+    slot_checked = bool(slot_start and slot_end)
+    output: list[dict] = []
+    for row in rows:
+        seat_enabled = row["status"] != "停用" and bool(row["is_bookable"])
+        open_from = parse_hm(row["open_from"])
+        open_to = parse_hm(row["open_to"])
+        reservations = reservations_by_seat.get(int(row["id"]), [])
+        available_slots = (
+            _free_time_ranges(open_from, open_to, reservations) if seat_enabled else []
+        )
+
+        available_for_slot = None
+        if slot_checked:
+            start = parse_hm(slot_start)
+            end = parse_hm(slot_end)
+            available_for_slot = (
+                seat_enabled
+                and row["room_status"] == "开放"
+                and open_from <= start < end <= open_to
+                and not any(
+                    parse_hm(item["start_time"]) < end
+                    and start < parse_hm(item["end_time"])
+                    for item in reservations
+                )
+            )
+            if available_for_slot is None:
+                available_for_slot = False
+
+        if filters.get("only_available"):
+            if slot_checked and not available_for_slot:
+                continue
+            if not slot_checked and not (seat_enabled and row["status"] == "空闲"):
+                continue
+
+        output.append(
+            {
+                "id": row["id"],
+                "code": row["code"],
+                "seat_type": row["seat_type"],
+                "position": row["position"],
+                "current_status": row["status"],
+                "is_bookable": bool(row["is_bookable"]),
+                "room": {
+                    "id": row["room_id"],
+                    "name": row["room_name"],
+                    "building": row["building"],
+                    "floor": row["floor"],
+                    "open_from": row["open_from"],
+                    "open_to": row["open_to"],
+                    "status": row["room_status"],
+                },
+                "zone": {
+                    "id": row["zone_id"],
+                    "code": row["zone_code"],
+                    "name": row["zone_name"],
+                    "type": row["zone_type"],
+                },
+                "available_for_slot": available_for_slot,
+                "available_slots": available_slots,
+            }
+        )
+    return output
+
+
+# ---------------------------------------------------------------------------
+# 预约：FR-03 / AC-03-01—AC-03-05
+# ---------------------------------------------------------------------------
+
+
+def _payload_dict() -> dict:
+    return request.get_json(silent=True) or request.form.to_dict(flat=True) or {}
+
+
+def _required_text(data: dict, *names: str) -> str:
+    for name in names:
+        value = data.get(name)
+        if value not in (None, ""):
+            return str(value).strip()
+    raise ApiError(400, "MISSING_FIELD", f"缺少必填字段：{names[0]}")
+
+
+def _seat_snapshot(row: sqlite3.Row) -> dict:
+    return {
+        "seat_id": row["id"],
+        "seat_code": row["code"],
+        "seat_status": row["status"],
+    }
+
+
+def create_reservation(user: sqlite3.Row, data: dict) -> dict:
+    """创建预约的事务内校验与写入（AC-03-01—05、NFR-05）。
+
+    校验顺序：账号状态 → 有效预约上限 → 时长/时间/开放时间/提前天数 →
+    座位状态与时段冲突。并发写入使用 BEGIN IMMEDIATE，并由数据库触发器兜底。
+    """
+    conn = db.get_db()
+    now = get_now()
+    now_s = fmt_dt(now)
+
+    seat_raw = _required_text(data, "seat_id")
+    try:
+        seat_id = int(seat_raw)
+    except ValueError:
+        raise ApiError(400, "INVALID_FIELD", "seat_id 必须为整数")
+
+    with db.immediate_transaction(conn):
+        user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+        if user_row is None:
+            raise ApiError(401, "UNAUTHORIZED", "登录账号不存在，请重新登录")
+
+        # BR-13：黑名单禁止新预约；教学模拟确认 Q-05 仅禁止新建，不影响已有预约。
+        active_blacklist = conn.execute(
+            """
+            SELECT * FROM blacklists
+             WHERE user_id = ? AND status = '生效中' AND expires_at > ?
+             ORDER BY expires_at DESC LIMIT 1
+            """,
+            (user_row["id"], now_s),
+        ).fetchone()
+        if user_row["account_status"] == "黑名单" or active_blacklist is not None:
+            until_text = (
+                active_blacklist["expires_at"]
+                if active_blacklist is not None
+                else user_row["blacklist_until"]
+            )
+            remaining_text = ""
+            if until_text:
+                try:
+                    remaining_text = f"，剩余解除时间约 {minutes_until(now, parse_dt(until_text))} 分钟"
+                except ValueError:
+                    remaining_text = ""
+            raise ApiError(
+                409,
+                "BLACKLISTED",
+                f"账号处于黑名单期间，禁止发起新预约{remaining_text}（BR-13）",
+            )
+
+        # BR-04：同时有效预约上限；上限从 rule_params 读取，不在路由硬编码。
+        max_active = db.get_rule_int(conn, "max_active_reservations")
+        active_count = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM reservations
+             WHERE user_id = ? AND status IN ('待生效', '待签到', '使用中')
+            """,
+            (user_row["id"],),
+        ).fetchone()["n"]
+        if active_count >= max_active:
+            raise ApiError(
+                409,
+                "ACTIVE_RESERVATION_LIMIT",
+                f"当前已持有 {active_count} 条有效预约，达到上限 {max_active} 个（BR-04）",
+            )
+
+        date_text = _required_text(data, "reservation_date", "date")
+        start_text = _required_text(data, "start_time", "start")
+        end_text = _required_text(data, "end_time", "end")
+        try:
+            reservation_date = parse_date(date_text)
+            start_time = parse_hm(start_text)
+            end_time = parse_hm(end_text)
+        except ValueError as exc:
+            raise ApiError(400, "INVALID_TIME", str(exc))
+
+        start_dt = datetime.combine(reservation_date, start_time)
+        end_dt = datetime.combine(reservation_date, end_time)
+        if end_dt <= start_dt:
+            raise ApiError(400, "INVALID_TIME_RANGE", "结束时刻必须晚于开始时刻（BR-05）")
+        if start_dt < now:
+            raise ApiError(409, "START_IN_PAST", "预约开始时刻不得早于服务端当前时间")
+
+        min_duration = db.get_rule_int(conn, "min_duration_minutes")
+        max_duration = db.get_rule_int(conn, "max_duration_minutes")
+        duration = minutes_between(start_time, end_time)
+        if duration < min_duration or duration > max_duration:
+            raise ApiError(
+                409,
+                "DURATION_OUT_OF_RANGE",
+                f"单次预约时长须在 {min_duration}—{max_duration} 分钟之间，当前 {duration} 分钟（BR-05）",
+            )
+
+        seat_row = conn.execute(
+            """
+            SELECT s.*, z.name AS zone_name, z.zone_type,
+                   r.name AS room_name, r.building, r.floor,
+                   r.open_from, r.open_to, r.status AS room_status
+              FROM seats s
+              JOIN zones z ON z.id = s.zone_id
+              JOIN rooms r ON r.id = s.room_id
+             WHERE s.id = ?
+            """,
+            (seat_id,),
+        ).fetchone()
+        if seat_row is None:
+            raise ApiError(404, "SEAT_NOT_FOUND", "目标座位不存在")
+
+        open_from = parse_hm(seat_row["open_from"])
+        open_to = parse_hm(seat_row["open_to"])
+        if seat_row["room_status"] != "开放":
+            raise ApiError(409, "ROOM_CLOSED", "目标自习室当前未开放（BR-03）")
+        if start_time < open_from or end_time > open_to:
+            raise ApiError(
+                409,
+                "OUTSIDE_OPEN_HOURS",
+                f"所选时段超出开放时间 {seat_row['open_from']}—{seat_row['open_to']}（BR-03）",
+            )
+
+        advance_days = db.get_rule_int(conn, "advance_booking_days")
+        days_ahead = (reservation_date - now.date()).days
+        if days_ahead > advance_days:
+            raise ApiError(
+                409,
+                "ADVANCE_LIMIT",
+                f"最多可提前 {advance_days} 天预约，当前选择提前 {days_ahead} 天（BR-06）",
+            )
+
+        if seat_row["status"] == "停用" or not bool(seat_row["is_bookable"]):
+            raise ApiError(409, "SEAT_DISABLED", "该座位处于停用状态，暂不可预约（BR-23、ST-10）")
+
+        conflict = conn.execute(
+            """
+            SELECT id FROM reservations
+             WHERE seat_id = ? AND reservation_date = ?
+               AND status IN ('待生效', '待签到', '使用中')
+               AND start_time < ? AND ? < end_time
+             LIMIT 1
+            """,
+            (seat_id, date_text, end_text, start_text),
+        ).fetchone()
+        if conflict is not None:
+            raise ApiError(
+                409,
+                "SEAT_TIME_CONFLICT",
+                "座位状态已变化：该座位在所选时段已被预约，请刷新可选列表（AC-03-05）",
+            )
+
+        reservation_no = (
+            "RS" + reservation_date.strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:6].upper()
+        )
+        before_seat_status = seat_row["status"]
+        try:
+            cursor = conn.execute(
+                """
+                INSERT INTO reservations
+                    (reservation_no, user_id, seat_id, room_id, zone_id,
+                     reservation_date, start_time, end_time, status, source,
+                     created_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '待生效', '学生自助', ?, ?)
+                """,
+                (
+                    reservation_no,
+                    user_row["id"],
+                    seat_id,
+                    seat_row["room_id"],
+                    seat_row["zone_id"],
+                    date_text,
+                    hm_text(start_time),
+                    hm_text(end_time),
+                    user_row["id"],
+                    now_s,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            if "SEAT_TIME_CONFLICT" in str(exc):
+                raise ApiError(
+                    409,
+                    "SEAT_TIME_CONFLICT",
+                    "座位状态已变化：该座位在所选时段已被预约，请刷新可选列表（AC-03-05）",
+                )
+            raise
+
+        reservation_id = int(cursor.lastrowid)
+        new_seat_status = "已预约" if before_seat_status == "空闲" else before_seat_status
+        if new_seat_status != before_seat_status:
+            conn.execute("UPDATE seats SET status = ? WHERE id = ?", (new_seat_status, seat_id))
+
+        early = db.get_rule_int(conn, "checkin_early_minutes")
+        late = db.get_rule_int(conn, "checkin_late_minutes")
+        checkin_start = (start_dt - timedelta(minutes=early)).strftime("%H:%M")
+        checkin_end = (start_dt + timedelta(minutes=late)).strftime("%H:%M")
+        notification_content = (
+            f"预约单 {reservation_no} 已创建：{seat_row['room_name']} {seat_row['code']}，"
+            f"{date_text} {hm_text(start_time)}—{hm_text(end_time)}；"
+            f"签到窗口 {checkin_start}—{checkin_end}。"
+        )
+        notification_cursor = conn.execute(
+            """
+            INSERT INTO notifications
+                (user_id, notification_type, title, content, created_at, delivery_result)
+            VALUES (?, '预约成功', '预约成功通知', ?, ?, '系统内消息已送达')
+            """,
+            (user_row["id"], notification_content, now_s),
+        )
+
+        db.write_audit(
+            conn,
+            actor_user_id=user_row["id"],
+            actor_name=user_row["name"],
+            actor_role=role_label(user_row["role"]),
+            action="提交预约",
+            target_type="预约单",
+            target_id=reservation_no,
+            before={"reservation": None, "seat_status": before_seat_status},
+            after={
+                "reservation_no": reservation_no,
+                "status": "待生效",
+                "seat_id": seat_id,
+                "seat_status": new_seat_status,
+                "reservation_date": date_text,
+                "start_time": hm_text(start_time),
+                "end_time": hm_text(end_time),
+            },
+            result="成功",
+            created_at=now_s,
+            ip_address=request.remote_addr,
+        )
+
+        return {
+            "id": reservation_id,
+            "reservation_no": reservation_no,
+            "seat_id": seat_id,
+            "seat_code": seat_row["code"],
+            "room_name": seat_row["room_name"],
+            "zone_name": seat_row["zone_name"],
+            "reservation_date": date_text,
+            "start_time": hm_text(start_time),
+            "end_time": hm_text(end_time),
+            "status": "待生效",
+            "source": "学生自助",
+            "seat_status": new_seat_status,
+            "notification": {
+                "id": int(notification_cursor.lastrowid),
+                "type": "预约成功",
+                "title": "预约成功通知",
+                "content": notification_content,
+                "delivery_result": "系统内消息已送达",
+            },
+        }
+
+
+def record_reservation_failure(user: sqlite3.Row, data: dict, error: ApiError) -> None:
+    """预约失败也写审计，保证无副作用但可追溯（FR-14）。"""
+    conn = db.get_db()
+    now_s = fmt_dt(get_now())
+    target_id = str(data.get("seat_id", "未知"))
+    try:
+        with db.immediate_transaction(conn):
+            db.write_audit(
+                conn,
+                actor_user_id=user["id"],
+                actor_name=user["name"],
+                actor_role=role_label(user["role"]),
+                action="提交预约",
+                target_type="座位",
+                target_id=target_id,
+                before={"reservation": None},
+                after={"reservation": None},
+                result=f"拒绝：{error.message}",
+                created_at=now_s,
+                ip_address=request.remote_addr,
+            )
+    except sqlite3.Error:
+        # 审计失败不覆盖原始业务拒绝原因；错误已由应用日志/响应体现。
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 取消预约：FR-04 / AC-04-01、AC-04-02
+# ---------------------------------------------------------------------------
+
+
+def reservation_row_to_dict(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "reservation_no": row["reservation_no"],
+        "seat_id": row["seat_id"],
+        "seat_code": row["seat_code"] if "seat_code" in row.keys() else None,
+        "room_name": row["room_name"] if "room_name" in row.keys() else None,
+        "reservation_date": row["reservation_date"],
+        "start_time": row["start_time"],
+        "end_time": row["end_time"],
+        "status": row["status"],
+        "source": row["source"],
+        "created_at": row["created_at"],
+        "cancelled_at": row["cancelled_at"],
+    }
+
+
+def list_my_reservations(user_id: int) -> list[dict]:
+    conn = db.get_db()
+    rows = conn.execute(
+        """
+        SELECT r.*, s.code AS seat_code, ro.name AS room_name
+          FROM reservations r
+          JOIN seats s ON s.id = r.seat_id
+          JOIN rooms ro ON ro.id = r.room_id
+         WHERE r.user_id = ?
+         ORDER BY r.reservation_date DESC, r.start_time DESC, r.id DESC
+        """,
+        (user_id,),
+    ).fetchall()
+    return [reservation_row_to_dict(row) for row in rows]
+
+
+def cancel_reservation(user: sqlite3.Row, reservation_id: int) -> dict:
+    """取消本人且尚未开始的预约；开始后拒绝（AC-04-01、AC-04-02）。"""
+    conn = db.get_db()
+    now = get_now()
+    now_s = fmt_dt(now)
+    with db.immediate_transaction(conn):
+        row = conn.execute(
+            """
+            SELECT r.*, s.code AS seat_code, s.status AS seat_status,
+                   s.is_bookable AS seat_bookable, ro.name AS room_name
+              FROM reservations r
+              JOIN seats s ON s.id = r.seat_id
+              JOIN rooms ro ON ro.id = r.room_id
+             WHERE r.id = ?
+            """,
+            (reservation_id,),
+        ).fetchone()
+        if row is None:
+            raise ApiError(404, "RESERVATION_NOT_FOUND", "预约单不存在")
+        if int(row["user_id"]) != int(user["id"]):
+            raise ApiError(403, "FORBIDDEN", "越权：只能取消本人的预约（NFR-07）")
+        if row["status"] not in ("待生效", "待签到"):
+            raise ApiError(
+                409,
+                "NOT_CANCELLABLE",
+                f"预约单当前状态为「{row['status']}」，不可取消",
+            )
+
+        start_dt = datetime.combine(
+            parse_date(row["reservation_date"]), parse_hm(row["start_time"])
+        )
+        if now >= start_dt:
+            raise ApiError(
+                409,
+                "CANCEL_WINDOW_CLOSED",
+                f"已过可取消时间：预约开始时刻为 {row['reservation_date']} {row['start_time']}（BR-10）",
+            )
+
+        conn.execute(
+            """
+            UPDATE reservations
+               SET status = '已取消', cancelled_at = ?, cancel_reason = '学生主动取消'
+             WHERE id = ?
+            """,
+            (now_s, reservation_id),
+        )
+        remaining = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM reservations
+             WHERE seat_id = ? AND id <> ?
+               AND status IN ('待生效', '待签到', '使用中')
+            """,
+            (row["seat_id"], reservation_id),
+        ).fetchone()["n"]
+        if row["seat_status"] != "停用":
+            new_seat_status = "已预约" if remaining else "空闲"
+            conn.execute(
+                "UPDATE seats SET status = ? WHERE id = ?",
+                (new_seat_status, row["seat_id"]),
+            )
+        else:
+            new_seat_status = "停用"
+
+        db.write_audit(
+            conn,
+            actor_user_id=user["id"],
+            actor_name=user["name"],
+            actor_role=role_label(user["role"]),
+            action="取消预约",
+            target_type="预约单",
+            target_id=row["reservation_no"],
+            before={
+                "reservation_status": row["status"],
+                "seat_status": row["seat_status"],
+            },
+            after={
+                "reservation_status": "已取消",
+                "seat_status": new_seat_status,
+                "cancelled_at": now_s,
+            },
+            result="成功",
+            created_at=now_s,
+            ip_address=request.remote_addr,
+        )
+        return {
+            "id": reservation_id,
+            "reservation_no": row["reservation_no"],
+            "status": "已取消",
+            "seat_id": row["seat_id"],
+            "seat_code": row["seat_code"],
+            "seat_status": new_seat_status,
+            "cancelled_at": now_s,
+            "violation_created": False,
+        }
+
+
+def record_cancel_failure(user: sqlite3.Row, reservation_id: int, error: ApiError) -> None:
+    conn = db.get_db()
+    now_s = fmt_dt(get_now())
+    try:
+        with db.immediate_transaction(conn):
+            db.write_audit(
+                conn,
+                actor_user_id=user["id"],
+                actor_name=user["name"],
+                actor_role=role_label(user["role"]),
+                action="取消预约",
+                target_type="预约单",
+                target_id=str(reservation_id),
+                before={"reservation_status": None},
+                after={"reservation_status": None},
+                result=f"拒绝：{error.message}",
+                created_at=now_s,
+                ip_address=request.remote_addr,
+            )
+    except sqlite3.Error:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Sprint 2：签到、签退、自动违约、申诉、黑名单
+# FR-04、FR-05、FR-10；AC-04-03—06、AC-05-01—07、AC-10-01—05
+# ---------------------------------------------------------------------------
+
+
+def notify_user(
+    conn: sqlite3.Connection,
+    user_id: int,
+    notification_type: str,
+    title: str,
+    content: str,
+    now_s: str,
+) -> int:
+    """写入系统内通知（DM-11；AC-03-01、AC-05-05、AC-10-01、AC-10-03）。"""
+    cursor = conn.execute(
+        """
+        INSERT INTO notifications
+            (user_id, notification_type, title, content, created_at, delivery_result)
+        VALUES (?, ?, ?, ?, ?, '系统内消息已送达')
+        """,
+        (user_id, notification_type, title, content, now_s),
+    )
+    return int(cursor.lastrowid)
+
+
+def recalculate_seat_status(conn: sqlite3.Connection, seat_id: int) -> str:
+    """根据该座位当前有效预约推导座位展示状态（BR-02、SM-01）。"""
+    seat = conn.execute("SELECT status FROM seats WHERE id = ?", (seat_id,)).fetchone()
+    if seat is None:
+        raise ApiError(404, "SEAT_NOT_FOUND", "座位不存在")
+    if seat["status"] == "停用":
+        return "停用"
+    rows = conn.execute(
+        """
+        SELECT status FROM reservations
+         WHERE seat_id = ? AND status IN ('待生效', '待签到', '使用中')
+        """,
+        (seat_id,),
+    ).fetchall()
+    statuses = [row["status"] for row in rows]
+    if "使用中" in statuses:
+        new_status = "使用中"
+    elif statuses:
+        new_status = "已预约"
+    else:
+        new_status = "空闲"
+    if new_status != seat["status"]:
+        conn.execute("UPDATE seats SET status = ? WHERE id = ?", (new_status, seat_id))
+    return new_status
+
+
+def _reservation_with_seat(conn: sqlite3.Connection, reservation_id: int) -> sqlite3.Row:
+    row = conn.execute(
+        """
+        SELECT r.*, s.code AS seat_code, s.status AS seat_status,
+               s.is_bookable AS seat_bookable, ro.name AS room_name
+          FROM reservations r
+          JOIN seats s ON s.id = r.seat_id
+          JOIN rooms ro ON ro.id = r.room_id
+         WHERE r.id = ?
+        """,
+        (reservation_id,),
+    ).fetchone()
+    if row is None:
+        raise ApiError(404, "RESERVATION_NOT_FOUND", "预约单不存在")
+    return row
+
+
+def checkin_reservation(user: sqlite3.Row, reservation_id: int, data: dict) -> dict:
+    """签到：窗口内将预约与座位置为「使用中」（AC-04-03—04、AC-04-06）。
+
+    BR-07、ST-03、ST-14、ST-16。早于窗口、晚于窗口或座位号不一致均拒绝，
+    且除系统状态推进外不改变预约状态、不写签到记录。
+    """
+    conn = db.get_db()
+    now = get_now()
+    now_s = fmt_dt(now)
+    seat_code = _required_text(data, "seat_code", "code")
+    method = str(data.get("method") or "座位编号").strip()
+    if method not in CHECKIN_METHODS:
+        raise ApiError(400, "INVALID_CHECKIN_METHOD", "签到方式仅支持二维码或座位编号")
+
+    with db.immediate_transaction(conn):
+        row = _reservation_with_seat(conn, reservation_id)
+        if int(row["user_id"]) != int(user["id"]):
+            raise ApiError(403, "FORBIDDEN", "越权：只能签到本人的预约（NFR-07）")
+
+        early = db.get_rule_int(conn, "checkin_early_minutes")
+        late = db.get_rule_int(conn, "checkin_late_minutes")
+        start_dt = datetime.combine(
+            parse_date(row["reservation_date"]), parse_hm(row["start_time"])
+        )
+        window_start = start_dt - timedelta(minutes=early)
+        window_end = start_dt + timedelta(minutes=late)
+
+        status = row["status"]
+        if status == "待生效" and window_start <= now <= window_end:
+            # ST-11：到达可签到阶段后由系统推进为「待签到」。
+            conn.execute("UPDATE reservations SET status='待签到' WHERE id=?", (reservation_id,))
+            status = "待签到"
+        if status != "待签到":
+            raise ApiError(
+                409,
+                "NOT_CHECKINABLE",
+                f"预约单当前状态为「{status}」，不可签到（ST-16）",
+            )
+        if now < window_start:
+            raise ApiError(
+                409,
+                "CHECKIN_WINDOW_NOT_STARTED",
+                f"早于签到窗口开始时间 {window_start.strftime('%H:%M')}（BR-07、ST-16）",
+            )
+        if now > window_end:
+            raise ApiError(
+                409,
+                "CHECKIN_WINDOW_CLOSED",
+                f"已超过签到截止时间 {window_end.strftime('%H:%M')}，不得签到；"
+                "系统将按 V1 未签到处理（BR-08、ST-16）",
+            )
+        if seat_code != row["seat_code"]:
+            raise ApiError(
+                409,
+                "SEAT_MISMATCH",
+                f"所扫/输入座位号 {seat_code} 与预约单座位 {row['seat_code']} 不一致（ST-16）",
+            )
+
+        before_status = row["status"]
+        cursor = conn.execute(
+            """
+            INSERT INTO checkins (reservation_id, checkin_at, method)
+            VALUES (?, ?, ?)
+            """,
+            (reservation_id, now_s, method),
+        )
+        conn.execute("UPDATE reservations SET status='使用中' WHERE id=?", (reservation_id,))
+        conn.execute("UPDATE seats SET status='使用中' WHERE id=?", (row["seat_id"],))
+        db.write_audit(
+            conn,
+            actor_user_id=user["id"],
+            actor_name=user["name"],
+            actor_role=role_label(user["role"]),
+            action="签到",
+            target_type="预约单",
+            target_id=row["reservation_no"],
+            before={"reservation_status": before_status, "seat_status": row["seat_status"]},
+            after={
+                "reservation_status": "使用中",
+                "seat_status": "使用中",
+                "checkin_at": now_s,
+                "method": method,
+            },
+            result="成功",
+            created_at=now_s,
+            ip_address=request.remote_addr,
+        )
+        return {
+            "checkin_id": int(cursor.lastrowid),
+            "reservation_id": reservation_id,
+            "reservation_no": row["reservation_no"],
+            "reservation_status": "使用中",
+            "seat_code": row["seat_code"],
+            "seat_status": "使用中",
+            "checkin_at": now_s,
+            "method": method,
+            "window": {
+                "start": window_start.strftime("%H:%M"),
+                "end": window_end.strftime("%H:%M"),
+            },
+        }
+
+
+def checkout_reservation(user: sqlite3.Row, reservation_id: int) -> dict:
+    """签退：记录实际使用时长并释放座位（AC-04-05、ST-06、ST-17）。"""
+    conn = db.get_db()
+    now = get_now()
+    now_s = fmt_dt(now)
+    with db.immediate_transaction(conn):
+        row = conn.execute(
+            """
+            SELECT r.*, s.code AS seat_code, s.status AS seat_status,
+                   c.id AS checkin_id, c.checkin_at
+              FROM reservations r
+              JOIN seats s ON s.id = r.seat_id
+              LEFT JOIN checkins c ON c.reservation_id = r.id
+             WHERE r.id = ?
+            """,
+            (reservation_id,),
+        ).fetchone()
+        if row is None:
+            raise ApiError(404, "RESERVATION_NOT_FOUND", "预约单不存在")
+        if int(row["user_id"]) != int(user["id"]):
+            raise ApiError(403, "FORBIDDEN", "越权：只能签退本人的预约（NFR-07）")
+        if row["status"] != "使用中":
+            raise ApiError(409, "NOT_USING", f"预约单当前状态为「{row['status']}」，不可签退")
+        if row["checkin_at"] is None:
+            raise ApiError(409, "CHECKIN_MISSING", "预约单缺少签到记录，无法签退")
+
+        end_dt = datetime.combine(
+            parse_date(row["reservation_date"]), parse_hm(row["end_time"])
+        )
+        if now > end_dt:
+            raise ApiError(
+                409,
+                "CHECKOUT_AFTER_END",
+                f"已超过预约结束时刻 {row['end_time']}，将按 V2 未签退由系统处理（BR-09）",
+            )
+        actual_minutes = max(
+            0, int((now - parse_dt(row["checkin_at"])).total_seconds() // 60)
+        )
+        conn.execute(
+            "UPDATE checkins SET checkout_at = ?, actual_minutes = ? WHERE reservation_id = ?",
+            (now_s, actual_minutes, reservation_id),
+        )
+        conn.execute("UPDATE reservations SET status='已完成' WHERE id=?", (reservation_id,))
+        new_seat_status = recalculate_seat_status(conn, row["seat_id"])
+        db.write_audit(
+            conn,
+            actor_user_id=user["id"],
+            actor_name=user["name"],
+            actor_role=role_label(user["role"]),
+            action="签退",
+            target_type="预约单",
+            target_id=row["reservation_no"],
+            before={"reservation_status": "使用中", "seat_status": row["seat_status"]},
+            after={
+                "reservation_status": "已完成",
+                "seat_status": new_seat_status,
+                "checkout_at": now_s,
+                "actual_minutes": actual_minutes,
+            },
+            result="成功",
+            created_at=now_s,
+            ip_address=request.remote_addr,
+        )
+        return {
+            "reservation_id": reservation_id,
+            "reservation_no": row["reservation_no"],
+            "reservation_status": "已完成",
+            "seat_code": row["seat_code"],
+            "seat_status": new_seat_status,
+            "checkout_at": now_s,
+            "actual_minutes": actual_minutes,
+        }
+
+
+def _send_blacklist_notice(
+    conn: sqlite3.Connection,
+    user_id: int,
+    title: str,
+    content: str,
+    now_s: str,
+) -> None:
+    notify_user(conn, user_id, "黑名单状态", title, content, now_s)
+
+
+def maybe_apply_blacklist(
+    conn: sqlite3.Connection, user_id: int, now_s: str
+) -> dict | None:
+    """有效违约累计达到阈值时自动加入黑名单（AC-05-05、AC-10-01、BR-12、ST-19）。"""
+    now = parse_dt(now_s)
+    user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if user is None:
+        return None
+    threshold = db.get_rule_int(conn, "blacklist_threshold")
+    active = conn.execute(
+        """
+        SELECT * FROM blacklists
+         WHERE user_id = ? AND status = '生效中' AND expires_at > ?
+         ORDER BY expires_at DESC LIMIT 1
+        """,
+        (user_id, now_s),
+    ).fetchone()
+    if int(user["effective_violation_count"]) < threshold or active is not None:
+        return None
+
+    days = db.get_rule_int(conn, "blacklist_days")
+    expires_at = fmt_dt(now + timedelta(days=days))
+    cursor = conn.execute(
+        """
+        INSERT INTO blacklists
+            (user_id, reason, source, effective_at, expires_at, status, created_at)
+        VALUES (?, ?, '自动', ?, ?, '生效中', ?)
+        """,
+        (
+            user_id,
+            f"有效违约累计达到 {threshold} 次",
+            now_s,
+            expires_at,
+            now_s,
+        ),
+    )
+    if user["account_status"] == "锁定":
+        conn.execute(
+            """
+            UPDATE users SET pre_lock_status='黑名单', blacklist_until=?
+             WHERE id=?
+            """,
+            (expires_at, user_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE users SET account_status='黑名单', blacklist_until=? WHERE id=?",
+            (expires_at, user_id),
+        )
+    content = (
+        f"有效违约累计达到 {threshold} 次，账号进入黑名单；"
+        f"黑名单期限至 {expires_at}。期间禁止发起新预约，已有预约可继续签到签退。"
+    )
+    _send_blacklist_notice(conn, user_id, "黑名单生效通知", content, now_s)
+    db.write_audit(
+        conn,
+        actor_user_id=None,
+        actor_name=SYSTEM_ACTOR_NAME,
+        actor_role=SYSTEM_ACTOR_ROLE,
+        action="黑名单生效",
+        target_type="账号",
+        target_id=user["student_no"],
+        before={
+            "account_status": user["account_status"],
+            "effective_violation_count": user["effective_violation_count"],
+        },
+        after={
+            "account_status": "黑名单" if user["account_status"] != "锁定" else "锁定（黑名单待生效）",
+            "effective_violation_count": user["effective_violation_count"],
+            "blacklist_until": expires_at,
+        },
+        result="成功：达到黑名单阈值",
+        created_at=now_s,
+    )
+    return {
+        "id": int(cursor.lastrowid),
+        "expires_at": expires_at,
+        "threshold": threshold,
+    }
+
+
+def expire_blacklists(conn: sqlite3.Connection, now_s: str) -> int:
+    """黑名单期限届满自动恢复账号（AC-10-03、ST-21）。"""
+    rows = conn.execute(
+        """
+        SELECT b.*, u.student_no, u.name AS user_name, u.account_status,
+               u.pre_lock_status
+          FROM blacklists b
+          JOIN users u ON u.id = b.user_id
+         WHERE b.status = '生效中' AND b.expires_at <= ?
+        """,
+        (now_s,),
+    ).fetchall()
+    count = 0
+    for row in rows:
+        conn.execute(
+            """
+            UPDATE blacklists
+               SET status='已到期', released_at=?, release_reason='期限届满自动解除'
+             WHERE id=?
+            """,
+            (now_s, row["id"]),
+        )
+        other_active = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM blacklists
+             WHERE user_id=? AND id<>? AND status='生效中' AND expires_at > ?
+            """,
+            (row["user_id"], row["id"], now_s),
+        ).fetchone()["n"]
+        new_status = row["account_status"]
+        if not other_active:
+            if row["account_status"] == "锁定":
+                conn.execute(
+                    """
+                    UPDATE users
+                       SET pre_lock_status=CASE WHEN pre_lock_status='黑名单' THEN '正常'
+                                                ELSE pre_lock_status END,
+                           blacklist_until=NULL
+                     WHERE id=?
+                    """,
+                    (row["user_id"],),
+                )
+                new_status = "锁定"
+            else:
+                conn.execute(
+                    "UPDATE users SET account_status='正常', blacklist_until=NULL WHERE id=?",
+                    (row["user_id"],),
+                )
+                new_status = "正常"
+        notify_user(
+            conn,
+            row["user_id"],
+            "黑名单状态",
+            "黑名单解除通知",
+            f"黑名单期限届满，账号预约权限已恢复；当前账号状态：{new_status}。",
+            now_s,
+        )
+        db.write_audit(
+            conn,
+            actor_user_id=None,
+            actor_name=SYSTEM_ACTOR_NAME,
+            actor_role=SYSTEM_ACTOR_ROLE,
+            action="黑名单自动解除",
+            target_type="账号",
+            target_id=row["student_no"],
+            before={"account_status": row["account_status"], "blacklist_id": row["id"]},
+            after={"account_status": new_status, "record_status": "已到期"},
+            result="成功：期限届满",
+            created_at=now_s,
+        )
+        count += 1
+    return count
+
+
+def _create_auto_violation(
+    conn: sqlite3.Connection,
+    reservation: sqlite3.Row,
+    violation_type: str,
+    basis: str,
+    now: datetime,
+    now_s: str,
+) -> dict | None:
+    """生成一条 V1/V2 违约记录；同一预约同一类型只生成一次（BR-11、AC-05-06）。"""
+    existing = conn.execute(
+        """
+        SELECT id FROM violations
+         WHERE reservation_id=? AND violation_type=?
+        """,
+        (reservation["id"], violation_type),
+    ).fetchone()
+    if existing is not None:
+        return None
+
+    violation_no = (
+        "V" + now.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:5].upper()
+    )
+    user = conn.execute(
+        "SELECT * FROM users WHERE id=?", (reservation["user_id"],)
+    ).fetchone()
+    before_seat_status = reservation["seat_status"]
+    before_count = int(user["effective_violation_count"])
+    cursor = conn.execute(
+        """
+        INSERT INTO violations
+            (violation_no, user_id, reservation_id, seat_id, violation_type,
+             occurred_at, basis, result, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, '已记违约并释放座位', '生效中', ?)
+        """,
+        (
+            violation_no,
+            reservation["user_id"],
+            reservation["id"],
+            reservation["seat_id"],
+            violation_type,
+            now_s,
+            basis,
+            now_s,
+        ),
+    )
+    conn.execute("UPDATE reservations SET status='已违约' WHERE id=?", (reservation["id"],))
+    new_seat_status = recalculate_seat_status(conn, reservation["seat_id"])
+    new_count = before_count + 1
+    conn.execute(
+        "UPDATE users SET effective_violation_count=? WHERE id=?",
+        (new_count, reservation["user_id"]),
+    )
+    notify_user(
+        conn,
+        reservation["user_id"],
+        "违约记录",
+        "违约记录生成通知",
+        (
+            f"预约单 {reservation['reservation_no']} 生成 {violation_type} 违约记录；"
+            f"座位 {reservation['seat_code']} 已释放。当前有效违约次数：{new_count}。"
+        ),
+        now_s,
+    )
+    db.write_audit(
+        conn,
+        actor_user_id=None,
+        actor_name=SYSTEM_ACTOR_NAME,
+        actor_role=SYSTEM_ACTOR_ROLE,
+        action="自动违约判定",
+        target_type="违约记录",
+        target_id=violation_no,
+        before={
+            "reservation_status": reservation["status"],
+            "seat_status": before_seat_status,
+            "effective_violation_count": before_count,
+        },
+        after={
+            "violation_type": violation_type,
+            "violation_status": "生效中",
+            "reservation_status": "已违约",
+            "seat_status": new_seat_status,
+            "effective_violation_count": new_count,
+        },
+        result="成功",
+        created_at=now_s,
+    )
+    blacklist = maybe_apply_blacklist(conn, reservation["user_id"], now_s)
+    return {
+        "id": int(cursor.lastrowid),
+        "violation_no": violation_no,
+        "type": violation_type,
+        "effective_violation_count": new_count,
+        "seat_status": new_seat_status,
+        "blacklist": blacklist,
+    }
+
+
+def run_maintenance_scan(
+    conn: sqlite3.Connection | None = None, now: datetime | None = None
+) -> dict:
+    """执行一次维护扫描：预约状态推进、V1/V2 违约、黑名单到期。
+
+    AC-05-01、AC-05-02、AC-05-06、AC-10-03；可由定时线程或管理员手动触发。
+    """
+    if conn is None:
+        conn = db.get_db()
+    now = now or get_now()
+    now_s = fmt_dt(now)
+    counts = {
+        "promoted_to_checkin": 0,
+        "v1_created": 0,
+        "v2_created": 0,
+        "blacklists_expired": 0,
+    }
+    with db.immediate_transaction(conn):
+        # 先处理已到期黑名单，确保后续计数与预约判定使用最新账号状态。
+        counts["blacklists_expired"] = expire_blacklists(conn, now_s)
+
+        early = db.get_rule_int(conn, "checkin_early_minutes")
+        late = db.get_rule_int(conn, "checkin_late_minutes")
+
+        # ST-11：到达签到窗口起点后，待生效 → 待签到。
+        for row in conn.execute(
+            "SELECT * FROM reservations WHERE status='待生效'"
+        ).fetchall():
+            start_dt = datetime.combine(
+                parse_date(row["reservation_date"]), parse_hm(row["start_time"])
+            )
+            window_start = start_dt - timedelta(minutes=early)
+            if now >= window_start:
+                conn.execute(
+                    "UPDATE reservations SET status='待签到' WHERE id=?", (row["id"],)
+                )
+                counts["promoted_to_checkin"] += 1
+
+        # V1：超过签到截止时刻仍未签到。
+        v1_rows = conn.execute(
+            """
+            SELECT r.*, s.code AS seat_code, s.status AS seat_status
+              FROM reservations r
+              JOIN seats s ON s.id = r.seat_id
+             WHERE r.status = '待签到'
+            """
+        ).fetchall()
+        for row in v1_rows:
+            start_dt = datetime.combine(
+                parse_date(row["reservation_date"]), parse_hm(row["start_time"])
+            )
+            deadline = start_dt + timedelta(minutes=late)
+            if now <= deadline:
+                continue
+            checked = conn.execute(
+                "SELECT 1 FROM checkins WHERE reservation_id=?", (row["id"],)
+            ).fetchone()
+            if checked is not None:
+                continue
+            created = _create_auto_violation(
+                conn,
+                row,
+                "V1 未签到",
+                f"超过签到截止时刻 {deadline.strftime('%H:%M')} 仍未签到（BR-08）",
+                now,
+                now_s,
+            )
+            if created is not None:
+                counts["v1_created"] += 1
+
+        # V2：超过预约结束时刻仍未签退。
+        v2_rows = conn.execute(
+            """
+            SELECT r.*, s.code AS seat_code, s.status AS seat_status
+              FROM reservations r
+              JOIN seats s ON s.id = r.seat_id
+             WHERE r.status = '使用中'
+            """
+        ).fetchall()
+        for row in v2_rows:
+            end_dt = datetime.combine(
+                parse_date(row["reservation_date"]), parse_hm(row["end_time"])
+            )
+            if now <= end_dt:
+                continue
+            created = _create_auto_violation(
+                conn,
+                row,
+                "V2 未签退",
+                f"超过预约结束时刻 {row['end_time']} 仍未签退（BR-09）",
+                now,
+                now_s,
+            )
+            if created is not None:
+                counts["v2_created"] += 1
+    return counts
+
+
+def submit_violation_appeal(
+    user: sqlite3.Row, violation_id: int, data: dict
+) -> dict:
+    """学生在申诉期内对本人「生效中」记录发起申诉（AC-05-03 前半、BR-14、ST-35）。"""
+    conn = db.get_db()
+    now = get_now()
+    now_s = fmt_dt(now)
+    reason = _required_text(data, "reason")
+    with db.immediate_transaction(conn):
+        row = conn.execute("SELECT * FROM violations WHERE id=?", (violation_id,)).fetchone()
+        if row is None:
+            raise ApiError(404, "VIOLATION_NOT_FOUND", "违约记录不存在")
+        if int(row["user_id"]) != int(user["id"]):
+            raise ApiError(403, "FORBIDDEN", "越权：只能申诉本人的违约记录（NFR-07）")
+        if row["status"] != "生效中":
+            raise ApiError(409, "NOT_APPEALABLE", f"记录当前状态为「{row['status']}」，不可申诉")
+        appeal_days = db.get_rule_int(conn, "appeal_days")
+        created_at = parse_dt(row["created_at"])
+        if now > created_at + timedelta(days=appeal_days):
+            raise ApiError(
+                409,
+                "APPEAL_WINDOW_CLOSED",
+                f"距记录生成已超过申诉期 {appeal_days} 个自然日，拒绝申诉（BR-14、ST-38）",
+            )
+        conn.execute(
+            """
+            UPDATE violations
+               SET status='申诉中', appeal_reason=?, appeal_at=?
+             WHERE id=?
+            """,
+            (reason, now_s, violation_id),
+        )
+        db.write_audit(
+            conn,
+            actor_user_id=user["id"],
+            actor_name=user["name"],
+            actor_role=role_label(user["role"]),
+            action="提交申诉",
+            target_type="违约记录",
+            target_id=row["violation_no"],
+            before={"status": row["status"], "appeal_reason": row["appeal_reason"]},
+            after={"status": "申诉中", "appeal_reason": reason, "appeal_at": now_s},
+            result="成功",
+            created_at=now_s,
+            ip_address=request.remote_addr,
+        )
+        return {
+            "id": violation_id,
+            "violation_no": row["violation_no"],
+            "status": "申诉中",
+            "appeal_reason": reason,
+            "appeal_at": now_s,
+        }
+
+
+def _lift_blacklist_after_recount(
+    conn: sqlite3.Connection,
+    user_id: int,
+    threshold: int,
+    now_s: str,
+) -> str | None:
+    """申诉成立回退计数后，若低于阈值则解除生效中黑名单（ST-36、ST-22）。"""
+    user = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if user is None or int(user["effective_violation_count"]) >= threshold:
+        return None
+    active = conn.execute(
+        """
+        SELECT * FROM blacklists
+         WHERE user_id=? AND status='生效中' AND expires_at > ?
+         ORDER BY expires_at DESC LIMIT 1
+        """,
+        (user_id, now_s),
+    ).fetchone()
+    if active is None:
+        return None
+    conn.execute(
+        """
+        UPDATE blacklists
+           SET status='已解除', released_at=?,
+               release_reason='申诉成立，有效违约计数回退至阈值以下'
+         WHERE id=?
+        """,
+        (now_s, active["id"]),
+    )
+    new_status = user["account_status"]
+    if user["account_status"] == "锁定":
+        conn.execute(
+            """
+            UPDATE users
+               SET pre_lock_status=CASE WHEN pre_lock_status='黑名单' THEN '正常'
+                                        ELSE pre_lock_status END,
+                   blacklist_until=NULL
+             WHERE id=?
+            """,
+            (user_id,),
+        )
+    else:
+        conn.execute(
+            "UPDATE users SET account_status='正常', blacklist_until=NULL WHERE id=?",
+            (user_id,),
+        )
+        new_status = "正常"
+    notify_user(
+        conn,
+        user_id,
+        "黑名单状态",
+        "黑名单解除通知",
+        "申诉成立，有效违约计数回退至阈值以下，黑名单已解除。",
+        now_s,
+    )
+    db.write_audit(
+        conn,
+        actor_user_id=None,
+        actor_name=SYSTEM_ACTOR_NAME,
+        actor_role=SYSTEM_ACTOR_ROLE,
+        action="申诉成立解除黑名单",
+        target_type="账号",
+        target_id=user["student_no"],
+        before={"account_status": user["account_status"], "blacklist_id": active["id"]},
+        after={"account_status": new_status, "record_status": "已解除"},
+        result="成功：计数低于阈值",
+        created_at=now_s,
+    )
+    return new_status
+
+
+def adjudicate_appeal(admin: sqlite3.Row, violation_id: int, data: dict) -> dict:
+    """管理员审核申诉：成立撤销并回退计数，不成立保持有效（AC-05-03、AC-05-07）。"""
+    conn = db.get_db()
+    now_s = fmt_dt(get_now())
+    decision_raw = str(data.get("decision") or "").strip()
+    conclusion = _required_text(data, "conclusion")
+    decision_map = {
+        "成立": "成立",
+        "approve": "成立",
+        "approved": "成立",
+        "不成立": "不成立",
+        "reject": "不成立",
+        "rejected": "不成立",
+    }
+    decision = decision_map.get(decision_raw.lower(), decision_map.get(decision_raw))
+    if decision is None:
+        raise ApiError(400, "INVALID_DECISION", "decision 只能为「成立」或「不成立」")
+
+    with db.immediate_transaction(conn):
+        row = conn.execute(
+            """
+            SELECT v.*, u.student_no, u.name AS user_name,
+                   u.effective_violation_count
+              FROM violations v
+              JOIN users u ON u.id = v.user_id
+             WHERE v.id=?
+            """,
+            (violation_id,),
+        ).fetchone()
+        if row is None:
+            raise ApiError(404, "VIOLATION_NOT_FOUND", "违约记录不存在")
+        if row["status"] != "申诉中":
+            raise ApiError(409, "NOT_IN_APPEAL", f"记录当前状态为「{row['status']}」，无需复核")
+
+        before = {
+            "status": row["status"],
+            "effective_violation_count": row["effective_violation_count"],
+            "appeal_reason": row["appeal_reason"],
+        }
+        new_count = int(row["effective_violation_count"])
+        if decision == "成立":
+            new_count = max(0, new_count - 1)
+            conn.execute(
+                """
+                UPDATE violations
+                   SET status='申诉成立已撤销', appeal_conclusion=?,
+                       appeal_judged_at=?, appeal_judged_by=?, result='申诉成立，撤销记录'
+                 WHERE id=?
+                """,
+                (conclusion, now_s, admin["id"], violation_id),
+            )
+            conn.execute(
+                "UPDATE users SET effective_violation_count=? WHERE id=?",
+                (new_count, row["user_id"]),
+            )
+            threshold = db.get_rule_int(conn, "blacklist_threshold")
+            _lift_blacklist_after_recount(conn, row["user_id"], threshold, now_s)
+            result_message = "成功：申诉成立，记录撤销并回退计数"
+            notice_title = "申诉结果：成立"
+        else:
+            conn.execute(
+                """
+                UPDATE violations
+                   SET status='申诉不成立已终结', appeal_conclusion=?,
+                       appeal_judged_at=?, appeal_judged_by=?
+                 WHERE id=?
+                """,
+                (conclusion, now_s, admin["id"], violation_id),
+            )
+            result_message = "成功：申诉不成立，记录保持有效"
+            notice_title = "申诉结果：不成立"
+
+        notify_user(
+            conn,
+            row["user_id"],
+            "申诉结果",
+            notice_title,
+            f"违约记录 {row['violation_no']} 的申诉结论：{conclusion}；当前有效违约次数：{new_count}。",
+            now_s,
+        )
+        db.write_audit(
+            conn,
+            actor_user_id=admin["id"],
+            actor_name=admin["name"],
+            actor_role=role_label(admin["role"]),
+            action="申诉复核",
+            target_type="违约记录",
+            target_id=row["violation_no"],
+            before=before,
+            after={
+                "status": "申诉成立已撤销" if decision == "成立" else "申诉不成立已终结",
+                "decision": decision,
+                "appeal_conclusion": conclusion,
+                "effective_violation_count": new_count,
+            },
+            result=result_message,
+            created_at=now_s,
+            ip_address=request.remote_addr,
+        )
+        return {
+            "id": violation_id,
+            "violation_no": row["violation_no"],
+            "decision": decision,
+            "status": "申诉成立已撤销" if decision == "成立" else "申诉不成立已终结",
+            "effective_violation_count": new_count,
+            "conclusion": conclusion,
+        }
+
+
+def release_blacklist(admin: sqlite3.Row, blacklist_id: int, data: dict) -> dict:
+    """管理员提前解除黑名单，原因必填并留痕（AC-10-04、BR-22、ST-22）。"""
+    conn = db.get_db()
+    now_s = fmt_dt(get_now())
+    reason = _required_text(data, "reason")
+    with db.immediate_transaction(conn):
+        row = conn.execute(
+            """
+            SELECT b.*, u.student_no, u.name AS user_name, u.account_status
+              FROM blacklists b
+              JOIN users u ON u.id=b.user_id
+             WHERE b.id=?
+            """,
+            (blacklist_id,),
+        ).fetchone()
+        if row is None:
+            raise ApiError(404, "BLACKLIST_NOT_FOUND", "黑名单记录不存在")
+        if row["status"] != "生效中":
+            raise ApiError(409, "BLACKLIST_NOT_ACTIVE", f"黑名单记录当前状态为「{row['status']}」")
+        conn.execute(
+            """
+            UPDATE blacklists
+               SET status='已解除', released_at=?, release_reason=?
+             WHERE id=?
+            """,
+            (now_s, reason, blacklist_id),
+        )
+        other_active = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM blacklists
+             WHERE user_id=? AND id<>? AND status='生效中' AND expires_at > ?
+            """,
+            (row["user_id"], blacklist_id, now_s),
+        ).fetchone()["n"]
+        new_status = row["account_status"]
+        if not other_active:
+            if row["account_status"] == "锁定":
+                conn.execute(
+                    """
+                    UPDATE users
+                       SET pre_lock_status=CASE WHEN pre_lock_status='黑名单' THEN '正常'
+                                                ELSE pre_lock_status END,
+                           blacklist_until=NULL
+                     WHERE id=?
+                    """,
+                    (row["user_id"],),
+                )
+                new_status = "锁定"
+            else:
+                conn.execute(
+                    "UPDATE users SET account_status='正常', blacklist_until=NULL WHERE id=?",
+                    (row["user_id"],),
+                )
+                new_status = "正常"
+        notify_user(
+            conn,
+            row["user_id"],
+            "黑名单状态",
+            "黑名单解除通知",
+            f"管理员已提前解除黑名单，原因：{reason}。当前账号状态：{new_status}。",
+            now_s,
+        )
+        db.write_audit(
+            conn,
+            actor_user_id=admin["id"],
+            actor_name=admin["name"],
+            actor_role=role_label(admin["role"]),
+            action="提前解除黑名单",
+            target_type="账号",
+            target_id=row["student_no"],
+            before={"blacklist_status": row["status"], "account_status": row["account_status"]},
+            after={
+                "blacklist_status": "已解除",
+                "account_status": new_status,
+                "release_reason": reason,
+            },
+            result="成功",
+            created_at=now_s,
+            ip_address=request.remote_addr,
+        )
+        return {
+            "id": blacklist_id,
+            "student_no": row["student_no"],
+            "blacklist_status": "已解除",
+            "account_status": new_status,
+            "released_at": now_s,
+            "release_reason": reason,
+        }
+
+
+def credit_summary(conn: sqlite3.Connection, user_id: int) -> dict:
+    """学生本人信用状态、剩余解除时间与解除条件（AC-10-05、FR-10）。"""
+    now = get_now()
+    now_s = fmt_dt(now)
+    user = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if user is None:
+        raise ApiError(401, "UNAUTHORIZED", "登录账号不存在")
+    active = conn.execute(
+        """
+        SELECT * FROM blacklists
+         WHERE user_id=? AND status='生效中' AND expires_at > ?
+         ORDER BY expires_at DESC LIMIT 1
+        """,
+        (user_id, now_s),
+    ).fetchone()
+    threshold = db.get_rule_int(conn, "blacklist_threshold")
+    remaining_minutes = None
+    expires_at = None
+    if active is not None:
+        expires_at = active["expires_at"]
+        remaining_minutes = minutes_until(now, parse_dt(expires_at))
+    return {
+        "account_status": user["account_status"],
+        "is_blacklisted": active is not None or user["account_status"] == "黑名单",
+        "effective_violation_count": user["effective_violation_count"],
+        "blacklist_threshold": threshold,
+        "blacklist_until": expires_at or user["blacklist_until"],
+        "remaining_minutes": remaining_minutes,
+        "release_conditions": [
+            "黑名单期限届满后由系统自动解除",
+            "对导致黑名单的违约记录申诉成立并回退计数后可提前解除",
+            "管理员核实特殊情况后可填写原因并提前解除",
+        ],
+        "active_blacklist_record": dict(active) if active is not None else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 页面与 API 路由
+# ---------------------------------------------------------------------------
+
+
+def create_app(test_config: dict | None = None) -> Flask:
+    app = Flask(__name__, template_folder="templates", static_folder="static")
+    app.config.from_object(Config)
+    if test_config:
+        app.config.update(test_config)
+    if app.config.get("NOW_PROVIDER") is None:
+        app.config["NOW_PROVIDER"] = lambda: datetime.now()
+    app.json.ensure_ascii = False
+    db.init_app(app)
+
+    with app.app_context():
+        db.init_db()
+        seed_database(now=app.config["NOW_PROVIDER"]())
+
+    @app.before_request
+    def load_current_user():
+        g.user = None
+        if request.endpoint == "static":
+            return
+        user_id = session.get("user_id")
+        if user_id is None:
+            return
+        row = db.get_db().execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if row is None:
+            session.clear()
+        else:
+            g.user = row
+
+    @app.context_processor
+    def inject_globals():
+        return {
+            "current_user": g.get("user"),
+            "role_labels": ROLE_LABELS,
+        }
+
+    @app.errorhandler(ApiError)
+    def handle_api_error(error: ApiError):
+        if wants_json():
+            return (
+                jsonify({"error": {"code": error.code, "message": error.message}}),
+                error.status,
+            )
+        return (
+            render_template(
+                "error.html",
+                status_code=error.status,
+                title="请求未完成",
+                message=error.message,
+            ),
+            error.status,
+        )
+
+    @app.errorhandler(404)
+    def not_found(_error):
+        if wants_json():
+            return jsonify({"error": {"code": "NOT_FOUND", "message": "资源不存在"}}), 404
+        return render_template("error.html", status_code=404, title="页面不存在", message="请求的页面不存在"), 404
+
+    @app.errorhandler(405)
+    def method_not_allowed(_error):
+        if wants_json():
+            return jsonify({"error": {"code": "METHOD_NOT_ALLOWED", "message": "请求方法不允许"}}), 405
+        return render_template("error.html", status_code=405, title="方法不允许", message="请求方法不允许"), 405
+
+    @app.errorhandler(500)
+    def internal_error(_error):
+        if wants_json():
+            return jsonify({"error": {"code": "INTERNAL_ERROR", "message": "服务器处理失败，请稍后重试"}}), 500
+        return render_template("error.html", status_code=500, title="服务器错误", message="服务器处理失败，请稍后重试"), 500
+
+    @app.get("/")
+    def index():
+        """登录后按角色进入工作台（FR-01、AC-01-01、AC-01-02）。"""
+        if g.user is None:
+            return redirect(url_for("login"))
+        return redirect(home_for_role(g.user["role"]))
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        """模拟 SSO 登录；会话与锁定判定（AC-01-01、AC-01-02、AC-01-04）。"""
+        if request.method == "GET":
+            if g.user is not None:
+                return redirect(home_for_role(g.user["role"]))
+            return render_template("login.html")
+
+        data = request.get_json(silent=True) if request.is_json else request.form
+        data = data or {}
+        student_no = str(data.get("student_no") or data.get("username") or "").strip()
+        password = str(data.get("password") or "")
+        if not student_no or not password:
+            message = "学号与密码均为必填项"
+            if request.is_json:
+                return jsonify({"error": {"code": "MISSING_FIELD", "message": message}}), 400
+            flash(message, "error")
+            return render_template("login.html"), 400
+
+        result = authenticate_user(student_no, password, request.remote_addr)
+        if not result["ok"]:
+            if request.is_json:
+                payload = {
+                    "error": {"code": result["code"], "message": result["message"]},
+                }
+                if "remaining_minutes" in result:
+                    payload["remaining_minutes"] = result["remaining_minutes"]
+                if "locked_until" in result:
+                    payload["locked_until"] = result["locked_until"]
+                return jsonify(payload), result["status"]
+            flash(result["message"], "error")
+            return render_template("login.html"), result["status"]
+
+        session.clear()
+        session.permanent = True
+        session["user_id"] = result["user"]["id"]
+        session["role"] = result["user"]["role"]
+        session["last_active_at"] = fmt_dt(get_now())
+        if request.is_json:
+            return jsonify(
+                {
+                    "message": "登录成功",
+                    "user": result["user"],
+                    "redirect": home_for_role(result["user"]["role"]),
+                }
+            )
+        return redirect(home_for_role(result["user"]["role"]))
+
+    @app.post("/logout")
+    def logout():
+        session.clear()
+        if wants_json():
+            return jsonify({"message": "已退出登录"})
+        flash("已退出登录", "info")
+        return redirect(url_for("login"))
+
+    @app.get("/student")
+    @role_required("student")
+    def student_home():
+        """学生工作台；只呈现学生入口（AC-01-01）。"""
+        conn = db.get_db()
+        active_count = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM reservations
+             WHERE user_id = ? AND status IN ('待生效', '待签到', '使用中')
+            """,
+            (g.user["id"],),
+        ).fetchone()["n"]
+        notifications = conn.execute(
+            "SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 5",
+            (g.user["id"],),
+        ).fetchall()
+        return render_template(
+            "student_home.html",
+            active_count=active_count,
+            notifications=notifications,
+        )
+
+    @app.get("/seats")
+    @login_required
+    def seats_page():
+        """座位查询页；所有已登录角色可读（权限矩阵第 3 行）。"""
+        conn = db.get_db()
+        rooms = conn.execute("SELECT * FROM rooms WHERE status = '开放' ORDER BY id").fetchall()
+        zones = conn.execute(
+            """
+            SELECT z.*, r.name AS room_name FROM zones z
+              JOIN rooms r ON r.id = z.room_id ORDER BY r.id, z.sort_order
+            """
+        ).fetchall()
+        default_date = (get_now().date() + timedelta(days=1)).isoformat()
+        return render_template(
+            "seats.html",
+            rooms=rooms,
+            zones=zones,
+            default_date=default_date,
+            can_book=g.user["role"] == "student",
+        )
+
+    @app.get("/reservations")
+    @role_required("student")
+    def reservations_page():
+        """学生本人预约列表与取消入口（FR-06、FR-04）。"""
+        return render_template(
+            "reservations.html",
+            reservations=list_my_reservations(g.user["id"]),
+        )
+
+    @app.get("/usage")
+    @role_required("student")
+    def usage_page():
+        """学生签到/签退页（FR-04、AC-04-03—06）。"""
+        conn = db.get_db()
+        now = get_now()
+        early = db.get_rule_int(conn, "checkin_early_minutes")
+        late = db.get_rule_int(conn, "checkin_late_minutes")
+        rows = conn.execute(
+            """
+            SELECT r.*, s.code AS seat_code, ro.name AS room_name,
+                   c.checkin_at, c.method AS checkin_method, c.checkout_at
+              FROM reservations r
+              JOIN seats s ON s.id = r.seat_id
+              JOIN rooms ro ON ro.id = r.room_id
+              LEFT JOIN checkins c ON c.reservation_id = r.id
+             WHERE r.user_id = ? AND r.status IN ('待签到', '使用中')
+             ORDER BY r.reservation_date, r.start_time
+            """,
+            (g.user["id"],),
+        ).fetchall()
+        items = []
+        for row in rows:
+            start_dt = datetime.combine(
+                parse_date(row["reservation_date"]), parse_hm(row["start_time"])
+            )
+            item = dict(row)
+            item["window_start"] = (start_dt - timedelta(minutes=early)).strftime("%H:%M")
+            item["window_end"] = (start_dt + timedelta(minutes=late)).strftime("%H:%M")
+            item["checkin_enabled"] = (
+                row["status"] == "待签到"
+                and start_dt - timedelta(minutes=early) <= now <= start_dt + timedelta(minutes=late)
+            )
+            items.append(item)
+        return render_template("usage.html", items=items, now_text=fmt_dt(now))
+
+    @app.get("/violations")
+    @role_required("student")
+    def violations_page():
+        """学生违约记录与申诉入口（FR-05、AC-05-03、AC-05-04）。"""
+        conn = db.get_db()
+        rows = conn.execute(
+            """
+            SELECT v.*, s.code AS seat_code
+              FROM violations v
+              JOIN seats s ON s.id = v.seat_id
+             WHERE v.user_id = ?
+             ORDER BY v.created_at DESC, v.id DESC
+            """,
+            (g.user["id"],),
+        ).fetchall()
+        return render_template(
+            "violations.html",
+            violations=rows,
+            appeal_days=db.get_rule_int(conn, "appeal_days"),
+        )
+
+    @app.get("/credit")
+    @role_required("student")
+    def credit_page():
+        """学生本人信用状态页（AC-10-05、FR-10）。"""
+        return render_template(
+            "credit.html", credit=credit_summary(db.get_db(), g.user["id"])
+        )
+
+    @app.get("/admin")
+    @role_required("admin")
+    def admin_home():
+        """管理员工作台；呈现管理入口（AC-01-02）及 Sprint 2 已开放能力。"""
+        conn = db.get_db()
+        seat_count = conn.execute("SELECT COUNT(*) AS n FROM seats").fetchone()["n"]
+        pending_appeals = conn.execute(
+            "SELECT COUNT(*) AS n FROM violations WHERE status='申诉中'"
+        ).fetchone()["n"]
+        active_blacklists = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM blacklists
+             WHERE status='生效中' AND expires_at > ?
+            """,
+            (fmt_dt(get_now()),),
+        ).fetchone()["n"]
+        return render_template(
+            "admin_home.html",
+            seat_count=seat_count,
+            pending_appeals=pending_appeals,
+            active_blacklists=active_blacklists,
+        )
+
+    @app.get("/admin/appeals")
+    @role_required("admin")
+    def admin_appeals_page():
+        """管理员申诉复核页（AC-05-03、AC-05-07）。"""
+        conn = db.get_db()
+        rows = conn.execute(
+            """
+            SELECT v.*, u.student_no, u.name AS user_name, s.code AS seat_code
+              FROM violations v
+              JOIN users u ON u.id=v.user_id
+              JOIN seats s ON s.id=v.seat_id
+             WHERE v.status='申诉中'
+             ORDER BY v.appeal_at, v.id
+            """
+        ).fetchall()
+        return render_template("admin_appeals.html", appeals=rows)
+
+    @app.get("/admin/blacklists")
+    @role_required("admin")
+    def admin_blacklists_page():
+        """管理员黑名单管理页（AC-10-04、FR-10）。"""
+        conn = db.get_db()
+        rows = conn.execute(
+            """
+            SELECT b.*, u.student_no, u.name AS user_name, u.account_status,
+                   u.effective_violation_count
+              FROM blacklists b
+              JOIN users u ON u.id=b.user_id
+             ORDER BY b.status='生效中' DESC, b.expires_at DESC, b.id DESC
+            """
+        ).fetchall()
+        return render_template("admin_blacklists.html", blacklists=rows)
+
+    @app.get("/admin/maintenance")
+    @role_required("admin")
+    def admin_maintenance_page():
+        """管理员手动触发维护扫描；同一服务由后台定时线程周期性执行。"""
+        conn = db.get_db()
+        return render_template(
+            "admin_maintenance.html",
+            scan_seconds=db.get_rule_int(conn, "violation_scan_seconds"),
+            now_text=fmt_dt(get_now()),
+        )
+
+    @app.get("/api/me")
+    @login_required
+    def api_me():
+        return jsonify({"user": public_user(g.user)})
+
+    @app.get("/api/seats")
+    @login_required
+    def api_seats():
+        """座位查询 API（FR-06、AC-06-01）。"""
+        date_text = request.args.get("date", "").strip() or None
+        start_text = request.args.get("start", "").strip() or None
+        end_text = request.args.get("end", "").strip() or None
+        if date_text:
+            try:
+                parse_date(date_text)
+            except ValueError:
+                raise ApiError(400, "INVALID_DATE", "date 格式应为 YYYY-MM-DD")
+        if bool(start_text) != bool(end_text):
+            raise ApiError(400, "INVALID_TIME_RANGE", "start 与 end 必须同时提供")
+        if start_text and not date_text:
+            raise ApiError(400, "MISSING_DATE", "按时段查询时必须同时提供 date")
+        if start_text:
+            try:
+                start_time = parse_hm(start_text)
+                end_time = parse_hm(end_text)
+            except ValueError as exc:
+                raise ApiError(400, "INVALID_TIME", str(exc))
+            if end_time <= start_time:
+                raise ApiError(400, "INVALID_TIME_RANGE", "end 必须晚于 start")
+
+        filters = {
+            "building": request.args.get("building", "").strip() or None,
+            "room_id": _optional_int_arg("room_id"),
+            "zone_id": _optional_int_arg("zone_id"),
+            "zone_type": request.args.get("zone_type", "").strip() or None,
+            "seat_type": request.args.get("seat_type", "").strip() or None,
+            "date": date_text,
+            "start_time": start_text,
+            "end_time": end_text,
+            "only_available": request.args.get("only_available", "").lower()
+            in ("1", "true", "yes"),
+        }
+        seats = query_seats(filters)
+        return jsonify(
+            {
+                "filters": filters,
+                "count": len(seats),
+                "seats": seats,
+                "note": (
+                    "current_status 是座位当前展示状态；available_for_slot 是所查日期/时段"
+                    "是否可预约；available_slots 是所查日期内的连续空档。"
+                ),
+            }
+        )
+
+    @app.post("/api/reservations")
+    @role_required("student")
+    def api_create_reservation():
+        """提交预约；仅学生角色可用（FR-03、AC-03-01—05）。"""
+        data = _payload_dict()
+        try:
+            reservation = create_reservation(g.user, data)
+        except ApiError as error:
+            record_reservation_failure(g.user, data, error)
+            raise
+        return jsonify({"message": "预约成功", "reservation": reservation}), 201
+
+    @app.get("/api/reservations/my")
+    @role_required("student")
+    def api_my_reservations():
+        """仅返回本人预约（FR-06、NFR-07）。"""
+        return jsonify({"reservations": list_my_reservations(g.user["id"])})
+
+    @app.post("/api/reservations/<int:reservation_id>/cancel")
+    @role_required("student")
+    def api_cancel_reservation(reservation_id: int):
+        """取消本人预约；开始后拒绝（AC-04-01、AC-04-02）。"""
+        try:
+            result = cancel_reservation(g.user, reservation_id)
+        except ApiError as error:
+            record_cancel_failure(g.user, reservation_id, error)
+            raise
+        return jsonify({"message": "取消成功", "reservation": result})
+
+    @app.post("/api/reservations/<int:reservation_id>/checkin")
+    @role_required("student")
+    def api_checkin(reservation_id: int):
+        """学生签到（FR-04、AC-04-03、AC-04-04、AC-04-06）。"""
+        result = checkin_reservation(g.user, reservation_id, _payload_dict())
+        return jsonify({"message": "签到成功", "checkin": result})
+
+    @app.post("/api/reservations/<int:reservation_id>/checkout")
+    @role_required("student")
+    def api_checkout(reservation_id: int):
+        """学生签退（FR-04、AC-04-05）。"""
+        result = checkout_reservation(g.user, reservation_id)
+        return jsonify({"message": "签退成功", "checkout": result})
+
+    @app.post("/api/violations/<int:violation_id>/appeal")
+    @role_required("student")
+    def api_submit_appeal(violation_id: int):
+        """学生发起违约申诉（FR-05、AC-05-03、AC-05-04）。"""
+        result = submit_violation_appeal(g.user, violation_id, _payload_dict())
+        return jsonify({"message": "申诉已提交", "violation": result})
+
+    @app.get("/api/credit")
+    @role_required("student")
+    def api_credit():
+        """学生本人信用状态（FR-10、AC-10-05）。"""
+        return jsonify({"credit": credit_summary(db.get_db(), g.user["id"])})
+
+    @app.post("/api/admin/violations/<int:violation_id>/appeal")
+    @role_required("admin")
+    def api_admin_adjudicate_appeal(violation_id: int):
+        """管理员审核申诉（FR-05、AC-05-03、AC-05-07）。"""
+        result = adjudicate_appeal(g.user, violation_id, _payload_dict())
+        return jsonify({"message": "申诉复核完成", "violation": result})
+
+    @app.post("/api/admin/blacklists/<int:blacklist_id>/release")
+    @role_required("admin")
+    def api_admin_release_blacklist(blacklist_id: int):
+        """管理员提前解除黑名单，原因必填（FR-10、AC-10-04）。"""
+        result = release_blacklist(g.user, blacklist_id, _payload_dict())
+        return jsonify({"message": "黑名单已解除", "blacklist": result})
+
+    @app.post("/api/admin/scan")
+    @role_required("admin")
+    def api_admin_scan():
+        """手动触发维护扫描（自动违约、签到状态推进、黑名单到期）。"""
+        counts = run_maintenance_scan()
+        return jsonify({"message": "扫描完成", "scan": counts, "at": fmt_dt(get_now())})
+
+    @app.post("/api/admin/manual-violation")
+    @role_required("admin")
+    def api_admin_manual_violation_placeholder():
+        """管理类受保护端点（仅用于权限边界校验）。
+
+        手动违约登记属于 FR-07、AC-07-03，后续 Sprint 实现；本版继续确保
+        学生直接请求被服务端拒绝（AC-01-03）。
+        """
+        raise ApiError(
+            501,
+            "NOT_IMPLEMENTED",
+            "手动违约登记属于后续 Sprint；本版仅验证管理员权限边界",
+        )
+
+    return app
+
+
+def start_scheduler(
+    app: Flask, stop_event: threading.Event | None = None
+) -> threading.Thread | None:
+    """启动守护线程周期执行维护扫描；间隔读取 P-15（NFR-03）。
+
+    AC-05-01/02、AC-10-03 的自动路径；管理员也可通过 POST /api/admin/scan 手动触发。
+    每轮单独打开应用上下文并关闭数据库连接，避免守护线程长期占用文件句柄。
+    """
+    if not app.config.get("ENABLE_SCHEDULER", True):
+        return None
+
+    def worker() -> None:
+        while stop_event is None or not stop_event.is_set():
+            interval = 60
+            try:
+                with app.app_context():
+                    conn = db.get_db()
+                    interval = db.get_rule_int(conn, "violation_scan_seconds")
+                    result = run_maintenance_scan(conn)
+                    app.logger.info("维护扫描完成：%s", result)
+            except Exception:  # 定时任务失败不得终止进程
+                app.logger.exception("维护扫描失败，将在下一周期重试")
+            wait_seconds = max(1, interval)
+            if stop_event is not None:
+                if stop_event.wait(wait_seconds):
+                    break
+            else:
+                time_module.sleep(wait_seconds)
+
+    thread = threading.Thread(target=worker, name="zxss-maintenance", daemon=True)
+    thread.start()
+    app.extensions["maintenance_thread"] = thread
+    return thread
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    # 每个版本使用独立端口与独立数据库（版本管理规则第 6、7 条）。
+    start_scheduler(app)
+    app.run(host=app.config["HOST"], port=app.config["PORT"], debug=False)
