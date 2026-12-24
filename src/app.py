@@ -3841,14 +3841,18 @@ def update_rule_param(admin: sqlite3.Row, param_key: str, data: dict) -> dict:
             raise ApiError(404, "PARAM_NOT_FOUND", "规则参数不存在")
         if row["value_type"] == "int":
             try:
-                normalized = str(int(value_raw))
-            except (TypeError, ValueError):
-                raise ApiError(400, "INVALID_PARAM_VALUE", "该参数必须为整数")
+                # 表单中的数字字符串仍可用，不能把 True 或 2.8 静默转成整数。
+                normalized = str(int(str(value_raw)))
+            except ValueError:
+                raise ApiError(400, "INVALID_PARAM_VALUE", "该参数必须为整数") from None
         elif row["value_type"] == "float":
             try:
-                normalized = str(float(value_raw))
-            except (TypeError, ValueError):
-                raise ApiError(400, "INVALID_PARAM_VALUE", "该参数必须为数值")
+                number = float(str(value_raw))
+                if not math.isfinite(number):
+                    raise ValueError
+                normalized = str(number)
+            except ValueError:
+                raise ApiError(400, "INVALID_PARAM_VALUE", "该参数必须为有限数值") from None
         elif row["value_type"] == "bool":
             normalized = "1" if str(value_raw).lower() in ("1", "true", "yes") else "0"
         else:
@@ -3871,6 +3875,17 @@ def update_rule_param(admin: sqlite3.Row, param_key: str, data: dict) -> dict:
                 f"{row['name']} 必须在 {min_value}—{max_value} {unit} 范围内，"
                 f"当前值 {normalized}{unit} 不在范围内（AC-13-02）",
             )
+        # P-02、P-03 各自合法也可能组成无效区间。持有写锁时检查另一端。
+        if param_key in ("min_duration_minutes", "max_duration_minutes"):
+            lower = (int(normalized) if param_key == "min_duration_minutes"
+                     else db.get_rule_int(conn, "min_duration_minutes"))
+            upper = (int(normalized) if param_key == "max_duration_minutes"
+                     else db.get_rule_int(conn, "max_duration_minutes"))
+            if lower >= upper:
+                raise ApiError(
+                    400, "PARAM_OUT_OF_RANGE",
+                    f"预约时长下限（{lower} 分钟）必须小于上限（{upper} 分钟）",
+                )
         conn.execute(
             "UPDATE rule_params SET value=?, updated_by=?, updated_at=? WHERE param_key=?",
             (normalized, admin["id"], now_s, param_key),
