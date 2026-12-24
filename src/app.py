@@ -94,7 +94,27 @@ def parse_dt(value: str) -> datetime:
 
 
 def parse_date(value: str) -> date_cls:
-    return datetime.strptime(value, "%Y-%m-%d").date()
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError("日期格式应为 YYYY-MM-DD") from None
+
+
+def _date_arg(name: str) -> str | None:
+    value = request.args.get(name, "").strip()
+    if not value:
+        return None
+    try:
+        return parse_date(value).isoformat()
+    except ValueError:
+        raise ApiError(400, "INVALID_DATE", f"{name} 格式应为 YYYY-MM-DD") from None
+
+
+def _reservation_date_keys(day: date_cls) -> list[str]:
+    """旧版按原文存日期。兼容月、日未补零及空格补位的日，保留按日期查索引。"""
+    months = {str(day.month), f"{day.month:02d}"}
+    days = {str(day.day), f"{day.day:02d}", f"{day.day:2d}"}
+    return [f"{day.year:04d}-{month}-{d}" for month in months for d in days]
 
 
 def parse_hm(value: str) -> time_cls:
@@ -588,15 +608,16 @@ def query_seats(filters: dict) -> list[dict]:
 
     reservations_by_seat: dict[int, list[sqlite3.Row]] = {}
     if filters.get("date"):
+        dates = _reservation_date_keys(parse_date(filters["date"]))
         for reservation in conn.execute(
-            """
+            f"""
             SELECT seat_id, start_time, end_time
               FROM reservations
-             WHERE reservation_date = ?
+             WHERE reservation_date IN ({','.join('?' for _ in dates)})
                AND status IN ('待生效', '待签到', '使用中')
              ORDER BY start_time
             """,
-            (filters["date"],),
+            dates,
         ).fetchall():
             reservations_by_seat.setdefault(int(reservation["seat_id"]), []).append(reservation)
 
@@ -689,6 +710,25 @@ def _seat_snapshot(row: sqlite3.Row) -> dict:
         "seat_code": row["code"],
         "seat_status": row["status"],
     }
+
+
+def _seat_time_conflict(
+    conn: sqlite3.Connection, seat_id: int, day: date_cls, start: time_cls,
+    end: time_cls, *, exclude_id: int | None = None,
+) -> bool:
+    """在写事务内按同一自然日和左闭右开时段判断，改期时排除原预约。"""
+    dates = _reservation_date_keys(day)
+    return conn.execute(
+        f"""
+        SELECT 1 FROM reservations
+         WHERE seat_id = ? AND reservation_date IN ({','.join('?' for _ in dates)})
+           AND status IN ('待生效', '待签到', '使用中')
+           AND start_time < ? AND ? < end_time
+           AND (? IS NULL OR id <> ?)
+         LIMIT 1
+        """,
+        (seat_id, *dates, hm_text(end), hm_text(start), exclude_id, exclude_id),
+    ).fetchone() is not None
 
 
 def create_reservation(
@@ -828,17 +868,8 @@ def create_reservation(
         if seat_row["status"] == "停用" or not bool(seat_row["is_bookable"]):
             raise ApiError(409, "SEAT_DISABLED", "该座位处于停用状态，暂不可预约（BR-23、ST-10）")
 
-        conflict = conn.execute(
-            """
-            SELECT id FROM reservations
-             WHERE seat_id = ? AND reservation_date = ?
-               AND status IN ('待生效', '待签到', '使用中')
-               AND start_time < ? AND ? < end_time
-             LIMIT 1
-            """,
-            (seat_id, date_text, end_text, start_text),
-        ).fetchone()
-        if conflict is not None:
+        date_text = reservation_date.isoformat()
+        if _seat_time_conflict(conn, seat_id, reservation_date, start_time, end_time):
             raise ApiError(
                 409,
                 "SEAT_TIME_CONFLICT",
@@ -1167,17 +1198,10 @@ def modify_reservation(user: sqlite3.Row, reservation_id: int, data: dict) -> di
         if start_time < open_from or end_time > open_to:
             raise ApiError(409, "OUTSIDE_OPEN_HOURS", "所选时段超出目标自习室开放时间")
 
-        conflict = conn.execute(
-            """
-            SELECT id FROM reservations
-             WHERE seat_id=? AND reservation_date=? AND id<>?
-               AND status IN ('待生效','待签到','使用中')
-               AND start_time < ? AND ? < end_time
-             LIMIT 1
-            """,
-            (seat_id, date_text, reservation_id, end_text, start_text),
-        ).fetchone()
-        if conflict is not None:
+        date_text = reservation_date.isoformat()
+        if _seat_time_conflict(
+            conn, seat_id, reservation_date, start_time, end_time, exclude_id=reservation_id
+        ):
             raise ApiError(409, "SEAT_TIME_CONFLICT", "目标座位在该时段已被预约")
 
         before = {
@@ -3536,23 +3560,22 @@ def _positive_int_arg(name: str, default: int, maximum: int = 100) -> int:
     return value
 
 
+def _date_range_args() -> tuple[str | None, str | None]:
+    date_from = _date_arg("date_from")
+    date_to = _date_arg("date_to")
+    if date_from and date_to and date_from > date_to:
+        raise ApiError(400, "INVALID_DATE_RANGE", "date_from 不能晚于 date_to")
+    return date_from, date_to
+
+
 def record_query_args() -> dict:
     """读取预约记录筛选与分页参数（AC-06-02—04）。"""
-    date_from = request.args.get("date_from", "").strip() or None
-    date_to = request.args.get("date_to", "").strip() or None
+    date_from, date_to = _date_range_args()
     status = request.args.get("status", "").strip() or None
     room_id = _optional_int_arg("room_id")
     allowed_statuses = ("待生效", "待签到", "使用中", "已完成", "已取消", "已违约")
     if status and status not in allowed_statuses:
         raise ApiError(400, "INVALID_STATUS", "status 取值不合法")
-    for label, value in (("date_from", date_from), ("date_to", date_to)):
-        if value:
-            try:
-                parse_date(value)
-            except ValueError:
-                raise ApiError(400, "INVALID_DATE", f"{label} 格式应为 YYYY-MM-DD")
-    if date_from and date_to and date_from > date_to:
-        raise ApiError(400, "INVALID_DATE_RANGE", "date_from 不能晚于 date_to")
     return {
         "date_from": date_from,
         "date_to": date_to,
@@ -3668,16 +3691,7 @@ def _safe_json(value):
 
 def audit_query_args() -> dict:
     """读取审计日志筛选与分页参数（AC-14-04）。"""
-    date_from = request.args.get("date_from", "").strip() or None
-    date_to = request.args.get("date_to", "").strip() or None
-    for label, value in (("date_from", date_from), ("date_to", date_to)):
-        if value:
-            try:
-                parse_date(value)
-            except ValueError:
-                raise ApiError(400, "INVALID_DATE", f"{label} 格式应为 YYYY-MM-DD")
-    if date_from and date_to and date_from > date_to:
-        raise ApiError(400, "INVALID_DATE_RANGE", "date_from 不能晚于 date_to")
+    date_from, date_to = _date_range_args()
     return {
         "actor": request.args.get("actor", "").strip() or None,
         "action": request.args.get("action", "").strip() or None,
@@ -5521,14 +5535,9 @@ def create_app(test_config: dict | None = None) -> Flask:
     @login_required
     def api_seats():
         """座位查询 API（FR-06、AC-06-01）。"""
-        date_text = request.args.get("date", "").strip() or None
+        date_text = _date_arg("date")
         start_text = request.args.get("start", "").strip() or None
         end_text = request.args.get("end", "").strip() or None
-        if date_text:
-            try:
-                parse_date(date_text)
-            except ValueError:
-                raise ApiError(400, "INVALID_DATE", "date 格式应为 YYYY-MM-DD")
         if bool(start_text) != bool(end_text):
             raise ApiError(400, "INVALID_TIME_RANGE", "start 与 end 必须同时提供")
         if start_text and not date_text:
