@@ -148,3 +148,4 @@
 | 轮次 | 既有约束 | 用例文件（tests/） |
 |---|---|---|
 | E1 | NFR-13 | `test_startup.py` |
+| E2 | AC-01-01、AC-01-04、NFR-08 | `test_login_state.py` |

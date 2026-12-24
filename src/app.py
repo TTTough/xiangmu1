@@ -43,7 +43,7 @@ from flask import (
 from werkzeug.security import check_password_hash
 
 import db
-from config import Config, ROLE_LABELS, PARAM_EFFECT_POINTS
+from config import Config, ROLE_LABELS, PARAM_EFFECT_POINTS, session_signing_key
 from seed import seed_database
 
 ACTIVE_STATUSES = ("待生效", "待签到", "使用中")
@@ -503,6 +503,8 @@ def authenticate_user(student_no: str, password: str, ip_address: str | None) ->
             "UPDATE users SET failed_login_count = 0, locked_until = NULL WHERE id = ?",
             (uid,),
         )
+        # sqlite3.Row 是查询时的快照，审计保留旧值，响应读取本次更新后的值。
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
         return {"ok": True, "user": public_user(row)}
 
 
@@ -4913,6 +4915,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     app.config.from_object(Config)
     if test_config:
         app.config.update(test_config)
+    if not app.secret_key:
+        app.secret_key = session_signing_key()
     if app.config.get("NOW_PROVIDER") is None:
         app.config["NOW_PROVIDER"] = lambda: datetime.now()
     app.json.ensure_ascii = False
@@ -4985,13 +4989,21 @@ def create_app(test_config: dict | None = None) -> Flask:
             return redirect(url_for("login"))
         return redirect(home_for_role(g.user["role"]))
 
+    def login_form():
+        conn = db.get_db()
+        return render_template(
+            "login.html",
+            lock_threshold=db.get_rule_int(conn, "login_lock_threshold"),
+            lock_minutes=db.get_rule_int(conn, "lock_duration_minutes"),
+        )
+
     @app.route("/login", methods=["GET", "POST"])
     def login():
         """模拟 SSO 登录；会话与锁定判定（AC-01-01、AC-01-02、AC-01-04）。"""
         if request.method == "GET":
             if g.user is not None:
                 return redirect(home_for_role(g.user["role"]))
-            return render_template("login.html")
+            return login_form()
 
         data = request.get_json(silent=True) if request.is_json else request.form
         data = data or {}
@@ -5002,7 +5014,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             if request.is_json:
                 return jsonify({"error": {"code": "MISSING_FIELD", "message": message}}), 400
             flash(message, "error")
-            return render_template("login.html"), 400
+            return login_form(), 400
 
         result = authenticate_user(student_no, password, request.remote_addr)
         if not result["ok"]:
@@ -5016,7 +5028,7 @@ def create_app(test_config: dict | None = None) -> Flask:
                     payload["locked_until"] = result["locked_until"]
                 return jsonify(payload), result["status"]
             flash(result["message"], "error")
-            return render_template("login.html"), result["status"]
+            return login_form(), result["status"]
 
         session.clear()
         session.permanent = True

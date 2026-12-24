@@ -7,14 +7,19 @@
 from __future__ import annotations
 
 import os
+import secrets
 from pathlib import Path
 
 
 BASE_DIR = Path(__file__).resolve().parent
 
 
+def session_signing_key() -> str:
+    """演示实例默认使用临时密钥。需要跨重启保留会话时显式配置。"""
+    return os.environ.get("ZXSS_SECRET_KEY") or secrets.token_hex(32)
+
+
 class Config:
-    SECRET_KEY = os.environ.get("ZXSS_SECRET_KEY", "zxss-dev-only-change-before-production")
     DATABASE = str(BASE_DIR / "data" / "app.db")
     HOST = "127.0.0.1"
     PORT = 5012
