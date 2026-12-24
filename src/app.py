@@ -693,14 +693,25 @@ def query_seats(filters: dict) -> list[dict]:
 
 
 def _payload_dict() -> dict:
-    return request.get_json(silent=True) or request.form.to_dict(flat=True) or {}
+    if not request.is_json:
+        return request.form.to_dict(flat=True)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise ApiError(400, "INVALID_JSON", "请提交包含字段和值的 JSON 对象")
+    return data
 
 
 def _required_text(data: dict, *names: str) -> str:
     for name in names:
         value = data.get(name)
-        if value not in (None, ""):
-            return str(value).strip()
+        if value is None:
+            continue
+        if type(value) is int and (name.endswith(("_id", "_no")) or name in ("code", "floor")):
+            return str(value)
+        if not isinstance(value, str):
+            raise ApiError(400, "INVALID_FIELD", f"字段 {name} 格式不正确")
+        if value.strip():
+            return value.strip()
     raise ApiError(400, "MISSING_FIELD", f"缺少必填字段：{names[0]}")
 
 
@@ -2583,8 +2594,6 @@ def update_my_contact(user: sqlite3.Row, data: dict) -> dict:
         if field in data:
             raise ApiError(400, "IMMUTABLE_FIELD", f"{field} 不允许在本接口修改")
     contact = _required_text(data, "contact")
-    if not contact:
-        raise ApiError(400, "MISSING_FIELD", "缺少必填字段：contact")
     if len(contact) > 100:
         raise ApiError(400, "INVALID_FIELD", "联系方式长度不能超过 100")
     with db.immediate_transaction(conn):
@@ -5024,10 +5033,12 @@ def create_app(test_config: dict | None = None) -> Flask:
                 return redirect(home_for_role(g.user["role"]))
             return login_form()
 
-        data = request.get_json(silent=True) if request.is_json else request.form
-        data = data or {}
-        student_no = str(data.get("student_no") or data.get("username") or "").strip()
-        password = str(data.get("password") or "")
+        data = _payload_dict()
+        account = data.get("student_no") or data.get("username") or ""
+        password = data.get("password")
+        if type(account) not in (str, int) or (password is not None and not isinstance(password, str)):
+            raise ApiError(400, "INVALID_FIELD", "学号或密码格式不正确")
+        student_no = str(account).strip()
         if not student_no or not password:
             message = "学号与密码均为必填项"
             if request.is_json:
