@@ -230,6 +230,12 @@ def test_all_existing_operations_are_audited(
     )
     assert checkin.status_code == 200
     clock.value = datetime(2026, 10, 16, 9, 0, 0)
+    # 08:30 至 09:00 恰好达到 P-17。过期请求不能改变业务状态。
+    assert student.post(f"/api/reservations/{checkin_reservation}/checkout").status_code == 401
+    assert db_query(
+        "SELECT status FROM reservations WHERE id=?", (checkin_reservation,)
+    )[0]["status"] == "使用中"
+    assert login_as(student).status_code == 200
     assert student.post(f"/api/reservations/{checkin_reservation}/checkout").status_code == 200
 
     # 自动违约
