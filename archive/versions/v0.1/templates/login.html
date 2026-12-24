@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}登录 · 智慧自习室预约与管理系统{% endblock %}
+{% block content %}
+<div class="login-wrap">
+  <section class="panel login-panel">
+    <h2>登录与身份认证（UC-01 / FR-01）</h2>
+    <p class="note">本版为模拟 SSO：使用学号与演示密码登录。权限与账号状态均由服务端校验，前端入口仅作呈现。</p>
+    <form method="post" action="{{ url_for('login') }}" class="stack">
+      <label for="student_no">学号</label>
+      <input id="student_no" name="student_no" autocomplete="username" required placeholder="请输入学号">
+      <label for="password">密码</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required placeholder="请输入密码">
+      <button class="act" type="submit">登录</button>
+    </form>
+    <div class="demo-box">
+      <h3>演示账号</h3>
+      <table>
+        <tr><th>角色</th><th>学号</th><th>密码</th><th>登录后入口</th></tr>
+        <tr><td>学生 R-01</td><td class="mono">246003384</td><td class="mono">student123</td><td>学生工作台</td></tr>
+        <tr><td>自习室管理员 R-02</td><td class="mono">900000001</td><td class="mono">admin123</td><td>管理工作台</td></tr>
+      </table>
+      <p class="note">连续失败 5 次账号锁定 15 分钟；锁定只限制登录，不影响已有预约与签到签退。参数来源：附录 A P-20、P-21（教学模拟已确认）。</p>
+    </div>
+  </section>
+
+  <section class="panel side-panel">
+    <h2>本版范围</h2>
+    <ul class="plain">
+      <li>登录、角色隔离与账号锁定（AC-01-01—04）</li>
+      <li>座位按楼栋/区域/日期/时段/类型筛选（AC-06-01）</li>
+      <li>预约、上限/时长/开放时间/提前天数校验（AC-03-01—05）</li>
+      <li>开始前取消、开始后拒绝取消（AC-04-01、AC-04-02）</li>
+    </ul>
+    <div class="notice">
+      <strong>后续 Sprint：</strong>签到/签退、自动违约、实时座位管理、投诉、评价、黑名单处置、统计与参数配置。
+    </div>
+  </section>
+</div>
+{% endblock %}
