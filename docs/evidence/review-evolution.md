@@ -1,0 +1,18 @@
+# v1.0 后的代码审查与演化
+
+2026-12-24 从 [24825fe](https://github.com/TTTough/xiangmu1/commit/24825fe593e1d40d1ab16fd55ba819d286ae2420) 开始。需求沿用 [SRS V1.7](../requirements/SRS-V1.7.md)，保留原 70 条 AC、历史归档与 v1.0 标签。本次按问题逐轮提交，编号仅用于跟踪变更。
+
+## 审查起点
+
+原版在独立副本的 `src/` 下运行 `python -m pytest -q`，128 项通过，用时 178.76 秒。下表标注的是**修复前**的代码位置。优先级高表示可能影响数据、登录状态或预约唯一性，中表示输入处理或信息一致性问题。
+
+| 轮次 | 优先级 | 原版证据 | 对用户的影响 |
+|---|---|---|---|
+| E1 启动 | 高 | [模块顶层调用工厂](https://github.com/TTTough/xiangmu1/blob/24825fe/src/app.py#L6025) | 只收集测试也会打开、建表或补种默认演示库 |
+| E2 登录 | 高 | [固定的默认签名密钥](https://github.com/TTTough/xiangmu1/blob/24825fe/src/config.py#L17)、[登录返回旧记录](https://github.com/TTTough/xiangmu1/blob/24825fe/src/app.py#L484-L506) | 不同默认实例沿用同一密钥，成功登录仍可能显示此前失败次数，登录页锁定提示写死 |
+| E3 会话 | 高 | [超时与活动时间](https://github.com/TTTough/xiangmu1/blob/24825fe/src/app.py#L248-L265)、[自动刷新](https://github.com/TTTough/xiangmu1/blob/24825fe/src/templates/analytics.html) | 到达空闲阈值时仍能续期，挂着统计页面也会持续刷新登录状态 |
+| E4 预约 | 高 | [日期解析](https://github.com/TTTough/xiangmu1/blob/24825fe/src/app.py#L96-L97)、[冲突查询](https://github.com/TTTough/xiangmu1/blob/24825fe/src/app.py#L828-L837) | 同一天若以两种文本保存，查询和冲突判定会把它们视为不同日期 |
+| E5 请求 | 中 | [输入辅助函数](https://github.com/TTTough/xiangmu1/blob/24825fe/src/app.py#L671-L680) | 非对象 JSON 可能触发内部异常，纯空格可能被当成有效原因 |
+| E6 参数 | 高 | [类型转换与范围校验](https://github.com/TTTough/xiangmu1/blob/24825fe/src/app.py#L3816-L3848) | 小数被截断，非有限数值和相互矛盾的预约时长可能被保存 |
+
+## 验证记录
