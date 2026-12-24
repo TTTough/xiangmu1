@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}系统管理工作台 · 智慧自习室{% endblock %}
+{% block content %}
+<section class="hero admin-hero">
+  <div>
+    <p class="eyebrow">R-03 系统管理员工作台</p>
+    <h2>{{ current_user['name'] }}，系统治理</h2>
+    <p class="note">本版提供审计日志查询与不可改删校验；参数配置页面将在后续 Sprint 开放。</p>
+  </div>
+  <div class="hero-counts">
+    <div class="hero-stat"><strong>{{ audit_count }}</strong><span>审计日志条数</span></div>
+  </div>
+</section>
+
+<div class="system-cards">
+  <a class="action-card" href="{{ url_for('sysadmin_audit_page') }}">
+    <span class="card-no">01</span>
+    <h3>审计日志查询</h3>
+    <p>按操作人、操作类型、目标对象与时间区间筛选，支持分页并展示变更前后取值。</p>
+    <span class="card-link">进入审计 →</span>
+  </a>
+  <div class="action-card muted">
+    <span class="card-no">02</span>
+    <h3>参数配置</h3>
+    <p>完整参数配置页、取值范围与变更历史将在后续 Sprint 开放；本版后端仅保留最小参数变更审计入口。</p>
+    <span class="badge">后续 Sprint</span>
+  </div>
+</div>
+{% endblock %}
