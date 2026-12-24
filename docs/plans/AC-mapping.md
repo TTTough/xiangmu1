@@ -151,3 +151,4 @@
 | E2 | AC-01-01、AC-01-04、NFR-08 | `test_login_state.py` |
 | E3 | NFR-08、AC-11-01、AC-11-06 | `test_session_idle.py` |
 | E4 | AC-03-05、AC-04-07/08、AC-06-01、NFR-05 | `test_booking_dates.py` |
+| E5 | BR-22、NFR-07、NFR-17、AC-02-04 | `test_request_fields.py` |
