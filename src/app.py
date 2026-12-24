@@ -6022,10 +6022,8 @@ def start_scheduler(
     return thread
 
 
-app = create_app()
-
-
 if __name__ == "__main__":
-    # 每个版本使用独立端口与独立数据库（版本管理规则第 6、7 条）。
+    # 只在显式启动时初始化演示库，导入工厂和收集测试不接触用户数据。
+    app = create_app()
     start_scheduler(app)
     app.run(host=app.config["HOST"], port=app.config["PORT"], debug=False)
