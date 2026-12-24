@@ -142,3 +142,9 @@
 | 他人修改 403、状态不允许 | `test_sprint11_modify.py::test_ac_04_08_other_student_and_bad_status_rejected` | AC-04-08、NFR-07 |
 | 并发修改与新建抢同一座位仅 1 条成功 | `test_sprint11_modify.py::test_concurrent_modify_and_create_only_one_succeeds` | AC-04-07、NFR-05 |
 | 修改页面可打开 | `test_sprint11_modify.py::test_modify_page_renders` | AC-04-07 |
+
+## v1.0 后新增回归（不增加 AC 编号）
+
+| 轮次 | 既有约束 | 用例文件（tests/） |
+|---|---|---|
+| E1 | NFR-13 | `test_startup.py` |
