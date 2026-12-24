@@ -149,3 +149,4 @@
 |---|---|---|
 | E1 | NFR-13 | `test_startup.py` |
 | E2 | AC-01-01、AC-01-04、NFR-08 | `test_login_state.py` |
+| E3 | NFR-08、AC-11-01、AC-11-06 | `test_session_idle.py` |

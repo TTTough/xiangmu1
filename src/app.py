@@ -245,23 +245,24 @@ def _forbidden(message: str):
     )
 
 
-def _session_authenticated():
-    """校验会话存在与空闲超时；成功时刷新活动时间。"""
-    if g.get("user") is None:
-        return _unauthorized()
-    last_active = session.get("last_active_at")
-    now = get_now()
+def _session_expiry_reason() -> str | None:
+    """在装载用户前统一检查空闲期，登录页和受保护路由采用同一时钟。"""
+    try:
+        last_active = parse_dt(session.get("last_active_at"))
+    except (ValueError, TypeError):
+        return "会话信息已失效，请重新登录"
     idle_minutes = db.get_rule_int(db.get_db(), "session_idle_minutes")
-    if last_active:
-        try:
-            last_dt = datetime.fromisoformat(last_active)
-        except ValueError:
-            last_dt = None
-        if last_dt is not None and (now - last_dt).total_seconds() > idle_minutes * 60:
-            session.clear()
-            g.user = None
-            return _unauthorized(f"会话已因连续 {idle_minutes} 分钟无操作失效，请重新登录")
-    session["last_active_at"] = fmt_dt(now)
+    if get_now() - last_active >= timedelta(minutes=idle_minutes):
+        return f"会话已因连续 {idle_minutes} 分钟无操作失效，请重新登录"
+    return None
+
+
+def _session_authenticated():
+    if g.get("user") is None:
+        return _unauthorized(g.get("session_error") or "请先登录后再访问")
+    # 统计页自动刷新只读取数据。此标记不能跳过会话检查和角色检查。
+    if request.endpoint != "api_analytics" or request.headers.get("X-Auto-Refresh") != "1":
+        session["last_active_at"] = fmt_dt(get_now())
     return None
 
 
@@ -4934,6 +4935,10 @@ def create_app(test_config: dict | None = None) -> Flask:
         user_id = session.get("user_id")
         if user_id is None:
             return
+        g.session_error = _session_expiry_reason()
+        if g.session_error:
+            session.clear()
+            return
         row = db.get_db().execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         if row is None:
             session.clear()
@@ -5046,6 +5051,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         return redirect(home_for_role(result["user"]["role"]))
 
     @app.post("/logout")
+    @login_required
     def logout():
         session.clear()
         if wants_json():

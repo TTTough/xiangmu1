@@ -26,6 +26,8 @@ class Config:
     TESTING = False
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = "Lax"
+    # 手动操作会更新 last_active_at。只读轮询不要重发旧 Cookie。
+    SESSION_REFRESH_EACH_REQUEST = False
     JSON_AS_ASCII = False
     # 由 __main__ 启动；扫描间隔仍从 rule_params 的 P-15 读取。
     ENABLE_SCHEDULER = True
