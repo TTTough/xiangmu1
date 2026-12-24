@@ -43,7 +43,7 @@ from flask import (
 from werkzeug.security import check_password_hash
 
 import db
-from config import Config, ROLE_LABELS, PARAM_EFFECT_POINTS
+from config import Config, ROLE_LABELS, PARAM_EFFECT_POINTS, session_signing_key
 from seed import seed_database
 
 ACTIVE_STATUSES = ("待生效", "待签到", "使用中")
@@ -94,7 +94,27 @@ def parse_dt(value: str) -> datetime:
 
 
 def parse_date(value: str) -> date_cls:
-    return datetime.strptime(value, "%Y-%m-%d").date()
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError("日期格式应为 YYYY-MM-DD") from None
+
+
+def _date_arg(name: str) -> str | None:
+    value = request.args.get(name, "").strip()
+    if not value:
+        return None
+    try:
+        return parse_date(value).isoformat()
+    except ValueError:
+        raise ApiError(400, "INVALID_DATE", f"{name} 格式应为 YYYY-MM-DD") from None
+
+
+def _reservation_date_keys(day: date_cls) -> list[str]:
+    """旧版按原文存日期。兼容月、日未补零及空格补位的日，保留按日期查索引。"""
+    months = {str(day.month), f"{day.month:02d}"}
+    days = {str(day.day), f"{day.day:02d}", f"{day.day:2d}"}
+    return [f"{day.year:04d}-{month}-{d}" for month in months for d in days]
 
 
 def parse_hm(value: str) -> time_cls:
@@ -245,23 +265,24 @@ def _forbidden(message: str):
     )
 
 
-def _session_authenticated():
-    """校验会话存在与空闲超时；成功时刷新活动时间。"""
-    if g.get("user") is None:
-        return _unauthorized()
-    last_active = session.get("last_active_at")
-    now = get_now()
+def _session_expiry_reason() -> str | None:
+    """在装载用户前统一检查空闲期，登录页和受保护路由采用同一时钟。"""
+    try:
+        last_active = parse_dt(session.get("last_active_at"))
+    except (ValueError, TypeError):
+        return "会话信息已失效，请重新登录"
     idle_minutes = db.get_rule_int(db.get_db(), "session_idle_minutes")
-    if last_active:
-        try:
-            last_dt = datetime.fromisoformat(last_active)
-        except ValueError:
-            last_dt = None
-        if last_dt is not None and (now - last_dt).total_seconds() > idle_minutes * 60:
-            session.clear()
-            g.user = None
-            return _unauthorized(f"会话已因连续 {idle_minutes} 分钟无操作失效，请重新登录")
-    session["last_active_at"] = fmt_dt(now)
+    if get_now() - last_active >= timedelta(minutes=idle_minutes):
+        return f"会话已因连续 {idle_minutes} 分钟无操作失效，请重新登录"
+    return None
+
+
+def _session_authenticated():
+    if g.get("user") is None:
+        return _unauthorized(g.get("session_error") or "请先登录后再访问")
+    # 统计页自动刷新只读取数据。此标记不能跳过会话检查和角色检查。
+    if request.endpoint != "api_analytics" or request.headers.get("X-Auto-Refresh") != "1":
+        session["last_active_at"] = fmt_dt(get_now())
     return None
 
 
@@ -503,6 +524,8 @@ def authenticate_user(student_no: str, password: str, ip_address: str | None) ->
             "UPDATE users SET failed_login_count = 0, locked_until = NULL WHERE id = ?",
             (uid,),
         )
+        # sqlite3.Row 是查询时的快照，审计保留旧值，响应读取本次更新后的值。
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
         return {"ok": True, "user": public_user(row)}
 
 
@@ -585,15 +608,16 @@ def query_seats(filters: dict) -> list[dict]:
 
     reservations_by_seat: dict[int, list[sqlite3.Row]] = {}
     if filters.get("date"):
+        dates = _reservation_date_keys(parse_date(filters["date"]))
         for reservation in conn.execute(
-            """
+            f"""
             SELECT seat_id, start_time, end_time
               FROM reservations
-             WHERE reservation_date = ?
+             WHERE reservation_date IN ({','.join('?' for _ in dates)})
                AND status IN ('待生效', '待签到', '使用中')
              ORDER BY start_time
             """,
-            (filters["date"],),
+            dates,
         ).fetchall():
             reservations_by_seat.setdefault(int(reservation["seat_id"]), []).append(reservation)
 
@@ -602,7 +626,9 @@ def query_seats(filters: dict) -> list[dict]:
     slot_checked = bool(slot_start and slot_end)
     output: list[dict] = []
     for row in rows:
-        seat_enabled = row["status"] != "停用" and bool(row["is_bookable"])
+        seat_enabled = (
+            row["room_status"] == "开放" and row["status"] != "停用" and bool(row["is_bookable"])
+        )
         open_from = parse_hm(row["open_from"])
         open_to = parse_hm(row["open_to"])
         reservations = reservations_by_seat.get(int(row["id"]), [])
@@ -616,7 +642,6 @@ def query_seats(filters: dict) -> list[dict]:
             end = parse_hm(slot_end)
             available_for_slot = (
                 seat_enabled
-                and row["room_status"] == "开放"
                 and open_from <= start < end <= open_to
                 and not any(
                     parse_hm(item["start_time"]) < end
@@ -624,13 +649,12 @@ def query_seats(filters: dict) -> list[dict]:
                     for item in reservations
                 )
             )
-            if available_for_slot is None:
-                available_for_slot = False
-
         if filters.get("only_available"):
             if slot_checked and not available_for_slot:
                 continue
-            if not slot_checked and not (seat_enabled and row["status"] == "空闲"):
+            if not slot_checked and filters.get("date") and not available_slots:
+                continue
+            if not filters.get("date") and not (seat_enabled and row["status"] == "空闲"):
                 continue
 
         output.append(
@@ -669,14 +693,25 @@ def query_seats(filters: dict) -> list[dict]:
 
 
 def _payload_dict() -> dict:
-    return request.get_json(silent=True) or request.form.to_dict(flat=True) or {}
+    if not request.is_json:
+        return request.form.to_dict(flat=True)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise ApiError(400, "INVALID_JSON", "请提交包含字段和值的 JSON 对象")
+    return data
 
 
 def _required_text(data: dict, *names: str) -> str:
     for name in names:
         value = data.get(name)
-        if value not in (None, ""):
-            return str(value).strip()
+        if value is None:
+            continue
+        if type(value) is int and (name.endswith(("_id", "_no")) or name in ("code", "floor")):
+            return str(value)
+        if not isinstance(value, str):
+            raise ApiError(400, "INVALID_FIELD", f"字段 {name} 格式不正确")
+        if value.strip():
+            return value.strip()
     raise ApiError(400, "MISSING_FIELD", f"缺少必填字段：{names[0]}")
 
 
@@ -686,6 +721,25 @@ def _seat_snapshot(row: sqlite3.Row) -> dict:
         "seat_code": row["code"],
         "seat_status": row["status"],
     }
+
+
+def _seat_time_conflict(
+    conn: sqlite3.Connection, seat_id: int, day: date_cls, start: time_cls,
+    end: time_cls, *, exclude_id: int | None = None,
+) -> bool:
+    """在写事务内按同一自然日和左闭右开时段判断，改期时排除原预约。"""
+    dates = _reservation_date_keys(day)
+    return conn.execute(
+        f"""
+        SELECT 1 FROM reservations
+         WHERE seat_id = ? AND reservation_date IN ({','.join('?' for _ in dates)})
+           AND status IN ('待生效', '待签到', '使用中')
+           AND start_time < ? AND ? < end_time
+           AND (? IS NULL OR id <> ?)
+         LIMIT 1
+        """,
+        (seat_id, *dates, hm_text(end), hm_text(start), exclude_id, exclude_id),
+    ).fetchone() is not None
 
 
 def create_reservation(
@@ -825,17 +879,8 @@ def create_reservation(
         if seat_row["status"] == "停用" or not bool(seat_row["is_bookable"]):
             raise ApiError(409, "SEAT_DISABLED", "该座位处于停用状态，暂不可预约（BR-23、ST-10）")
 
-        conflict = conn.execute(
-            """
-            SELECT id FROM reservations
-             WHERE seat_id = ? AND reservation_date = ?
-               AND status IN ('待生效', '待签到', '使用中')
-               AND start_time < ? AND ? < end_time
-             LIMIT 1
-            """,
-            (seat_id, date_text, end_text, start_text),
-        ).fetchone()
-        if conflict is not None:
+        date_text = reservation_date.isoformat()
+        if _seat_time_conflict(conn, seat_id, reservation_date, start_time, end_time):
             raise ApiError(
                 409,
                 "SEAT_TIME_CONFLICT",
@@ -1164,17 +1209,10 @@ def modify_reservation(user: sqlite3.Row, reservation_id: int, data: dict) -> di
         if start_time < open_from or end_time > open_to:
             raise ApiError(409, "OUTSIDE_OPEN_HOURS", "所选时段超出目标自习室开放时间")
 
-        conflict = conn.execute(
-            """
-            SELECT id FROM reservations
-             WHERE seat_id=? AND reservation_date=? AND id<>?
-               AND status IN ('待生效','待签到','使用中')
-               AND start_time < ? AND ? < end_time
-             LIMIT 1
-            """,
-            (seat_id, date_text, reservation_id, end_text, start_text),
-        ).fetchone()
-        if conflict is not None:
+        date_text = reservation_date.isoformat()
+        if _seat_time_conflict(
+            conn, seat_id, reservation_date, start_time, end_time, exclude_id=reservation_id
+        ):
             raise ApiError(409, "SEAT_TIME_CONFLICT", "目标座位在该时段已被预约")
 
         before = {
@@ -2556,8 +2594,6 @@ def update_my_contact(user: sqlite3.Row, data: dict) -> dict:
         if field in data:
             raise ApiError(400, "IMMUTABLE_FIELD", f"{field} 不允许在本接口修改")
     contact = _required_text(data, "contact")
-    if not contact:
-        raise ApiError(400, "MISSING_FIELD", "缺少必填字段：contact")
     if len(contact) > 100:
         raise ApiError(400, "INVALID_FIELD", "联系方式长度不能超过 100")
     with db.immediate_transaction(conn):
@@ -3533,23 +3569,22 @@ def _positive_int_arg(name: str, default: int, maximum: int = 100) -> int:
     return value
 
 
+def _date_range_args() -> tuple[str | None, str | None]:
+    date_from = _date_arg("date_from")
+    date_to = _date_arg("date_to")
+    if date_from and date_to and date_from > date_to:
+        raise ApiError(400, "INVALID_DATE_RANGE", "date_from 不能晚于 date_to")
+    return date_from, date_to
+
+
 def record_query_args() -> dict:
     """读取预约记录筛选与分页参数（AC-06-02—04）。"""
-    date_from = request.args.get("date_from", "").strip() or None
-    date_to = request.args.get("date_to", "").strip() or None
+    date_from, date_to = _date_range_args()
     status = request.args.get("status", "").strip() or None
     room_id = _optional_int_arg("room_id")
     allowed_statuses = ("待生效", "待签到", "使用中", "已完成", "已取消", "已违约")
     if status and status not in allowed_statuses:
         raise ApiError(400, "INVALID_STATUS", "status 取值不合法")
-    for label, value in (("date_from", date_from), ("date_to", date_to)):
-        if value:
-            try:
-                parse_date(value)
-            except ValueError:
-                raise ApiError(400, "INVALID_DATE", f"{label} 格式应为 YYYY-MM-DD")
-    if date_from and date_to and date_from > date_to:
-        raise ApiError(400, "INVALID_DATE_RANGE", "date_from 不能晚于 date_to")
     return {
         "date_from": date_from,
         "date_to": date_to,
@@ -3665,16 +3700,7 @@ def _safe_json(value):
 
 def audit_query_args() -> dict:
     """读取审计日志筛选与分页参数（AC-14-04）。"""
-    date_from = request.args.get("date_from", "").strip() or None
-    date_to = request.args.get("date_to", "").strip() or None
-    for label, value in (("date_from", date_from), ("date_to", date_to)):
-        if value:
-            try:
-                parse_date(value)
-            except ValueError:
-                raise ApiError(400, "INVALID_DATE", f"{label} 格式应为 YYYY-MM-DD")
-    if date_from and date_to and date_from > date_to:
-        raise ApiError(400, "INVALID_DATE_RANGE", "date_from 不能晚于 date_to")
+    date_from, date_to = _date_range_args()
     return {
         "actor": request.args.get("actor", "").strip() or None,
         "action": request.args.get("action", "").strip() or None,
@@ -3815,14 +3841,18 @@ def update_rule_param(admin: sqlite3.Row, param_key: str, data: dict) -> dict:
             raise ApiError(404, "PARAM_NOT_FOUND", "规则参数不存在")
         if row["value_type"] == "int":
             try:
-                normalized = str(int(value_raw))
-            except (TypeError, ValueError):
-                raise ApiError(400, "INVALID_PARAM_VALUE", "该参数必须为整数")
+                # 表单中的数字字符串仍可用，不能把 True 或 2.8 静默转成整数。
+                normalized = str(int(str(value_raw)))
+            except ValueError:
+                raise ApiError(400, "INVALID_PARAM_VALUE", "该参数必须为整数") from None
         elif row["value_type"] == "float":
             try:
-                normalized = str(float(value_raw))
-            except (TypeError, ValueError):
-                raise ApiError(400, "INVALID_PARAM_VALUE", "该参数必须为数值")
+                number = float(str(value_raw))
+                if not math.isfinite(number):
+                    raise ValueError
+                normalized = str(number)
+            except ValueError:
+                raise ApiError(400, "INVALID_PARAM_VALUE", "该参数必须为有限数值") from None
         elif row["value_type"] == "bool":
             normalized = "1" if str(value_raw).lower() in ("1", "true", "yes") else "0"
         else:
@@ -3845,6 +3875,17 @@ def update_rule_param(admin: sqlite3.Row, param_key: str, data: dict) -> dict:
                 f"{row['name']} 必须在 {min_value}—{max_value} {unit} 范围内，"
                 f"当前值 {normalized}{unit} 不在范围内（AC-13-02）",
             )
+        # P-02、P-03 各自合法也可能组成无效区间。持有写锁时检查另一端。
+        if param_key in ("min_duration_minutes", "max_duration_minutes"):
+            lower = (int(normalized) if param_key == "min_duration_minutes"
+                     else db.get_rule_int(conn, "min_duration_minutes"))
+            upper = (int(normalized) if param_key == "max_duration_minutes"
+                     else db.get_rule_int(conn, "max_duration_minutes"))
+            if lower >= upper:
+                raise ApiError(
+                    400, "PARAM_OUT_OF_RANGE",
+                    f"预约时长下限（{lower} 分钟）必须小于上限（{upper} 分钟）",
+                )
         conn.execute(
             "UPDATE rule_params SET value=?, updated_by=?, updated_at=? WHERE param_key=?",
             (normalized, admin["id"], now_s, param_key),
@@ -4913,6 +4954,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     app.config.from_object(Config)
     if test_config:
         app.config.update(test_config)
+    if not app.secret_key:
+        app.secret_key = session_signing_key()
     if app.config.get("NOW_PROVIDER") is None:
         app.config["NOW_PROVIDER"] = lambda: datetime.now()
     app.json.ensure_ascii = False
@@ -4929,6 +4972,10 @@ def create_app(test_config: dict | None = None) -> Flask:
             return
         user_id = session.get("user_id")
         if user_id is None:
+            return
+        g.session_error = _session_expiry_reason()
+        if g.session_error:
+            session.clear()
             return
         row = db.get_db().execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         if row is None:
@@ -4985,24 +5032,34 @@ def create_app(test_config: dict | None = None) -> Flask:
             return redirect(url_for("login"))
         return redirect(home_for_role(g.user["role"]))
 
+    def login_form():
+        conn = db.get_db()
+        return render_template(
+            "login.html",
+            lock_threshold=db.get_rule_int(conn, "login_lock_threshold"),
+            lock_minutes=db.get_rule_int(conn, "lock_duration_minutes"),
+        )
+
     @app.route("/login", methods=["GET", "POST"])
     def login():
         """模拟 SSO 登录；会话与锁定判定（AC-01-01、AC-01-02、AC-01-04）。"""
         if request.method == "GET":
             if g.user is not None:
                 return redirect(home_for_role(g.user["role"]))
-            return render_template("login.html")
+            return login_form()
 
-        data = request.get_json(silent=True) if request.is_json else request.form
-        data = data or {}
-        student_no = str(data.get("student_no") or data.get("username") or "").strip()
-        password = str(data.get("password") or "")
+        data = _payload_dict()
+        account = data.get("student_no") or data.get("username") or ""
+        password = data.get("password")
+        if type(account) not in (str, int) or (password is not None and not isinstance(password, str)):
+            raise ApiError(400, "INVALID_FIELD", "学号或密码格式不正确")
+        student_no = str(account).strip()
         if not student_no or not password:
             message = "学号与密码均为必填项"
             if request.is_json:
                 return jsonify({"error": {"code": "MISSING_FIELD", "message": message}}), 400
             flash(message, "error")
-            return render_template("login.html"), 400
+            return login_form(), 400
 
         result = authenticate_user(student_no, password, request.remote_addr)
         if not result["ok"]:
@@ -5016,7 +5073,7 @@ def create_app(test_config: dict | None = None) -> Flask:
                     payload["locked_until"] = result["locked_until"]
                 return jsonify(payload), result["status"]
             flash(result["message"], "error")
-            return render_template("login.html"), result["status"]
+            return login_form(), result["status"]
 
         session.clear()
         session.permanent = True
@@ -5034,6 +5091,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         return redirect(home_for_role(result["user"]["role"]))
 
     @app.post("/logout")
+    @login_required
     def logout():
         session.clear()
         if wants_json():
@@ -5467,7 +5525,7 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.get("/analytics")
     @role_required("admin", "sysadmin", "logistics")
     def analytics_page():
-        """数据分析页面；10 秒局部刷新且保留筛选（FR-11、AC-11-01—06）。"""
+        """数据分析页面；按 P-14 局部刷新且保留筛选（FR-11、AC-11-01—06）。"""
         conn = db.get_db()
         if g.user["role"] == "admin":
             rooms = get_admin_rooms(conn, int(g.user["id"]))
@@ -5477,6 +5535,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         return render_template(
             "analytics.html",
             rooms=rooms,
+            refresh_seconds=db.get_rule_int(conn, "data_refresh_seconds"),
             default_date_from=(today - timedelta(days=6)).isoformat(),
             default_date_to=today.isoformat(),
         )
@@ -5503,14 +5562,9 @@ def create_app(test_config: dict | None = None) -> Flask:
     @login_required
     def api_seats():
         """座位查询 API（FR-06、AC-06-01）。"""
-        date_text = request.args.get("date", "").strip() or None
+        date_text = _date_arg("date")
         start_text = request.args.get("start", "").strip() or None
         end_text = request.args.get("end", "").strip() or None
-        if date_text:
-            try:
-                parse_date(date_text)
-            except ValueError:
-                raise ApiError(400, "INVALID_DATE", "date 格式应为 YYYY-MM-DD")
         if bool(start_text) != bool(end_text):
             raise ApiError(400, "INVALID_TIME_RANGE", "start 与 end 必须同时提供")
         if start_text and not date_text:
@@ -6022,10 +6076,8 @@ def start_scheduler(
     return thread
 
 
-app = create_app()
-
-
 if __name__ == "__main__":
-    # 每个版本使用独立端口与独立数据库（版本管理规则第 6、7 条）。
+    # 只在显式启动时初始化演示库，导入工厂和收集测试不接触用户数据。
+    app = create_app()
     start_scheduler(app)
     app.run(host=app.config["HOST"], port=app.config["PORT"], debug=False)

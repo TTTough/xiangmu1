@@ -21,7 +21,7 @@
         <tr><td>系统管理员</td><td class="mono">900000002</td><td class="mono">sysadmin123</td><td>审计日志</td></tr>
         <tr><td>后勤部门</td><td class="mono">900000003</td><td class="mono">logistics123</td><td>数据分析</td></tr>
       </table>
-      <p class="note">连续失败 5 次账号锁定 15 分钟；锁定只限制登录，不影响已有预约与签到签退。</p>
+      <p class="note">连续失败 {{ lock_threshold }} 次账号锁定 {{ lock_minutes }} 分钟；锁定只限制登录，不影响已有预约与签到签退。</p>
     </div>
   </section>
 </div>

@@ -7,20 +7,27 @@
 from __future__ import annotations
 
 import os
+import secrets
 from pathlib import Path
 
 
 BASE_DIR = Path(__file__).resolve().parent
 
 
+def session_signing_key() -> str:
+    """演示实例默认使用临时密钥。需要跨重启保留会话时显式配置。"""
+    return os.environ.get("ZXSS_SECRET_KEY") or secrets.token_hex(32)
+
+
 class Config:
-    SECRET_KEY = os.environ.get("ZXSS_SECRET_KEY", "zxss-dev-only-change-before-production")
     DATABASE = str(BASE_DIR / "data" / "app.db")
     HOST = "127.0.0.1"
     PORT = 5012
     TESTING = False
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = "Lax"
+    # 手动操作会更新 last_active_at。只读轮询不要重发旧 Cookie。
+    SESSION_REFRESH_EACH_REQUEST = False
     JSON_AS_ASCII = False
     # 由 __main__ 启动；扫描间隔仍从 rule_params 的 P-15 读取。
     ENABLE_SCHEDULER = True

@@ -2,7 +2,21 @@
 
 《软件工程》课程项目。系统面向高校自习室，提供座位查询、预约与修改、签到签退、违约与申诉、黑名单、投诉评价、数据分析、通知与规则参数配置。
 
-**最终版：v1.0　端口：5012　AC：70 / 70　测试：128 passed**
+**课程定版 v1.0 · 当前主线完成 8 轮纠错 · 端口 5012 · 164 项测试通过**
+
+## 代码审查与项目演化
+
+2026-12-24 在 v1.0 基础上补充 36 项回归测试。相同的新增用例在原版上有 34 项失败、2 项通过，修复后 36 项全部通过。沿用 SRS V1.7 的 70 条验收标准，原版 128 项测试的历史记录保留。
+
+| 阶段 | 重点改进 | 可观察的结果 |
+|---|---|---|
+| E1—E3 | 启动、登录和会话 | 收集测试不接触演示库。登录规则与配置一致，统计页自动轮询不延长登录状态 |
+| E4—E6 | 预约、输入和参数 | 同日不同写法并发抢座仅一笔成功。空白处置理由被拒绝，预约时长上下限不会互相矛盾 |
+| E7—E8 | 查座与统计 | 关闭的房间不列空档。统计页跟随配置调整刷新周期，较早的响应不会覆盖新筛选 |
+
+查看[完整审查、逐轮代码差异和验收证据](docs/evidence/review-evolution.md) · [任务卡](docs/tasks/任务卡.md) · [测试与需求映射](docs/plans/AC-mapping.md) · [接口变更](docs/design/接口与关键设计说明书.md)
+
+**启动提示**　默认用临时密钥签名会话，重启服务后需重新登录。需要保持会话时，在运行环境中设置私有的 `ZXSS_SECRET_KEY`，不要提交到仓库。演示账号仍用于本机教学。
 
 ## 小组
 
@@ -32,7 +46,7 @@ Windows 用户可直接双击仓库根目录的 `启动系统.bat`，脚本会�
 ```powershell
 cd src
 python -m pip install -r requirements.txt
-python -m pytest -q      # 128 passed
+python -m pytest -q      # 当前主线 164 项
 python app.py            # http://127.0.0.1:5012
 ```
 
@@ -71,7 +85,7 @@ python app.py            # http://127.0.0.1:5012
 
 ## 历史版本归档
 
-`archive/versions/` 保存 v0.1—v0.11 的历史版本快照，按当时状态原样归档，不含 `data/`、缓存与 zip；`src/` 为 v1.0 最终版源码，未受影响。
+`archive/versions/` 保存 v0.1—v0.11 的原始快照，不含 `data/`、缓存与 zip。标签 `v1.0` 保留课程定版，`src/` 包含后续纠错。
 
 - 归档索引：[docs/evidence/version-iteration.md](docs/evidence/version-iteration.md)
 - 历史版本 tag：`v0.1`、`v0.2`、`v0.3`、`v0.4`、`v0.5`、`v0.6`、`v0.7`、`v0.8`、`v0.9`、`v0.10`、`v0.11`
@@ -107,9 +121,9 @@ python app.py            # http://127.0.0.1:5012
 │  ├─ evidence/              测试、验收与验证证据
 │  ├─ guides/                启动、环境、问题指南
 │  └─ ai-usage-log.md        AI 使用记录
-├─ src/                      v1.0 最终版源码（Flask + SQLite）
+├─ src/                      当前主线源码（Flask + SQLite）
 ├─ archive/versions/         v0.1—v0.11 历史版本快照（独立提交与同名 tag）
-├─ tests/                    128 条 pytest
+├─ tests/                    164 项 pytest（含新增 36 项）
 ├─ scripts/                  图渲染、文档转换与自检脚本
 └─ assets/
    ├─ figures/               13 组 39 个图文件

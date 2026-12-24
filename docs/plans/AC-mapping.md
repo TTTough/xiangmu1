@@ -142,3 +142,16 @@
 | 他人修改 403、状态不允许 | `test_sprint11_modify.py::test_ac_04_08_other_student_and_bad_status_rejected` | AC-04-08、NFR-07 |
 | 并发修改与新建抢同一座位仅 1 条成功 | `test_sprint11_modify.py::test_concurrent_modify_and_create_only_one_succeeds` | AC-04-07、NFR-05 |
 | 修改页面可打开 | `test_sprint11_modify.py::test_modify_page_renders` | AC-04-07 |
+
+## v1.0 后新增回归（不增加 AC 编号）
+
+| 轮次 | 既有约束 | 用例文件（tests/） |
+|---|---|---|
+| E1 | NFR-13 | `test_startup.py` |
+| E2 | AC-01-01、AC-01-04、NFR-08 | `test_login_state.py` |
+| E3 | NFR-08、AC-11-01、AC-11-06 | `test_session_idle.py` |
+| E4 | AC-03-05、AC-04-07/08、AC-06-01、NFR-05 | `test_booking_dates.py` |
+| E5 | BR-22、NFR-07、NFR-17、AC-02-04 | `test_request_fields.py` |
+| E6 | AC-13-02、AC-13-03、BR-05 | `test_rule_consistency.py` |
+| E7 | AC-06-01、BR-03 | `test_room_availability.py` |
+| E8 | AC-11-01、AC-11-03、AC-11-06、NFR-12 | `test_refresh_setting.py` |
