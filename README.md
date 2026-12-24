@@ -65,8 +65,31 @@ python app.py            # http://127.0.0.1:5012
 | 任务卡 | `docs/tasks/任务卡.md` |
 | 验证证据 | `docs/evidence/`（含 `stage-acceptance-S11.md`、`ADR-06-and-Q24-verification.md`） |
 | 版本历史 | `docs/evidence/version-history.md` |
+| 历史版本归档说明 | `docs/evidence/version-iteration.md` |
 | 启动/环境/问题指南 | `docs/guides/` |
 | 附件总清单 | `assets/attachments/00-附件清单.md` / `.docx` / `.pdf` |
+
+## 历史版本归档
+
+`archive/versions/` 保存 v0.1—v0.11 的历史版本快照，按当时状态原样归档，不含 `data/`、缓存与 zip；`src/` 为 v1.0 最终版源码，未受影响。
+
+- 归档索引：[docs/evidence/version-iteration.md](docs/evidence/version-iteration.md)
+- 历史版本 tag：`v0.1`、`v0.2`、`v0.3`、`v0.4`、`v0.5`、`v0.6`、`v0.7`、`v0.8`、`v0.9`、`v0.10`、`v0.11`
+- 最终版 tag：`v1.0` 仍指向最终版提交（与 v0.11 功能一致，端口 5012）
+
+| 版本 | 归档路径 | 对应 tag |
+|---|---|---|
+| v0.1 | `archive/versions/v0.1/` | `v0.1` |
+| v0.2 | `archive/versions/v0.2/` | `v0.2` |
+| v0.3 | `archive/versions/v0.3/` | `v0.3` |
+| v0.4 | `archive/versions/v0.4/` | `v0.4` |
+| v0.5 | `archive/versions/v0.5/` | `v0.5` |
+| v0.6 | `archive/versions/v0.6/` | `v0.6` |
+| v0.7 | `archive/versions/v0.7/` | `v0.7` |
+| v0.8 | `archive/versions/v0.8/` | `v0.8` |
+| v0.9 | `archive/versions/v0.9/` | `v0.9` |
+| v0.10 | `archive/versions/v0.10/` | `v0.10` |
+| v0.11 | `archive/versions/v0.11/` | `v0.11` |
 
 ## 目录结构
 
@@ -85,6 +108,7 @@ python app.py            # http://127.0.0.1:5012
 │  ├─ guides/                启动、环境、问题指南
 │  └─ ai-usage-log.md        AI 使用记录
 ├─ src/                      v1.0 最终版源码（Flask + SQLite）
+├─ archive/versions/         v0.1—v0.11 历史版本快照（独立提交与同名 tag）
 ├─ tests/                    128 条 pytest
 ├─ scripts/                  图渲染、文档转换与自检脚本
 └─ assets/
@@ -97,7 +121,7 @@ python app.py            # http://127.0.0.1:5012
 
 - 材料 A/B 是 2026-10-29 需求阶段的历史记录，引用 SRS V1.3 与 68 条 AC；当前需求为 SRS V1.7、70 条 AC，未改写历史材料正文。
 - 系统使用模拟 SSO，不接入真实统一身份认证；未做压测与恢复演练（助教确认演示验收口径）。
-- 仓库不包含数据库文件、缓存、旧版本目录、课程资料 PDF 或旧 zip。
+- 仓库不包含数据库文件、缓存、课程资料 PDF 或旧 zip；历史版本源码归档在 `archive/versions/`，见“历史版本归档”。
 
 ## 系统业务分工与成员工作
 
