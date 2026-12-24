@@ -48,6 +48,7 @@
 </section>
 
 {% if can_book %}
+<div id="reserve-message" role="status"></div>
 <section class="panel" id="reserve-panel" hidden>
   <h2>提交预约</h2>
   <div id="selected-summary" class="selected-summary"></div>
@@ -55,7 +56,6 @@
     <button class="act" id="btn-reserve" type="button">确认预约所选座位</button>
     <span class="note">提交时服务端重新校验黑名单、有效预约上限、时长、开放时间、提前天数与时段冲突。</span>
   </div>
-  <div id="reserve-message"></div>
 </section>
 {% else %}
 <section class="panel">
@@ -72,6 +72,8 @@
   var canBook = {{ 'true' if can_book else 'false' }};
   var selected = null;
   var lastSeats = [];
+  var queryVersion = 0;
+  var reserving = false;
 
   function el(id) { return document.getElementById(id); }
   function esc(value) {
@@ -113,6 +115,7 @@
       var slotText = "";
       if (seat.available_for_slot === true) { slotText = '<div class="slot ok">该时段可约</div>'; }
       if (seat.available_for_slot === false) { slotText = '<div class="slot bad">该时段不可约</div>'; }
+      if (seat.room.status !== "开放") { slotText = '<div class="slot bad">自习室已关闭</div>'; }
       var slots = seat.available_slots.length
         ? seat.available_slots.map(function (s) { return s.start + "—" + s.end; }).join("，")
         : "无可预约空档";
@@ -122,9 +125,9 @@
         slotText +
         '<div class="slots">空档：' + esc(slots) + '</div>';
       card.addEventListener("click", function () {
+        if (canBook) { el("reserve-message").textContent = ""; }
         selected = seat;
         renderSeats({seats: lastSeats});
-        if (canBook) { renderSelected(); }
       });
       grid.appendChild(card);
     });
@@ -148,25 +151,32 @@
       '<p>日期：<span class="mono">' + esc(el("f-date").value) + '</span>；时段：<span class="mono">' +
       esc(el("f-start").value) + "—" + esc(el("f-end").value) + '</span>；当日空档：' + esc(slots) + '</p>';
     var button = el("btn-reserve");
-    button.disabled = selected.available_for_slot === false || selected.current_status === "停用";
+    button.disabled = reserving || selected.available_for_slot !== true;
   }
   function loadSeats() {
+    var version = ++queryVersion;
+    selected = null;
+    el("seat-grid").textContent = "";
+    renderSelected();
     show(el("query-message"), "info", "正在查询……");
     fetch("/api/seats?" + queryParams().toString(), {headers: {"Accept": "application/json"}})
       .then(function (response) { return response.json().then(function (body) { return {ok: response.ok, body: body}; }); })
       .then(function (result) {
+        if (version !== queryVersion) { return; }
         if (!result.ok) {
           show(el("query-message"), "bad", result.body.error.message || "查询失败");
           return;
         }
-        el("query-message").innerHTML = "共 " + result.body.count + " 个座位；current_status 为当前展示状态，空档按所选日期计算。";
-        selected = null;
+        el("query-message").textContent = "共 " + result.body.count + " 个座位。空档按所选日期计算。";
         renderSeats(result.body);
       })
-      .catch(function () { show(el("query-message"), "bad", "查询请求失败，请重试"); });
+      .catch(function () {
+        if (version === queryVersion) { show(el("query-message"), "bad", "查询请求失败，请重试"); }
+      });
   }
   function reserve() {
-    if (!selected) { return; }
+    if (reserving || !selected || selected.available_for_slot !== true) { return; }
+    reserving = true;
     var button = el("btn-reserve");
     button.disabled = true;
     fetch("/api/reservations", {
@@ -181,7 +191,6 @@
     }).then(function (response) {
       return response.json().then(function (body) { return {ok: response.ok, body: body}; });
     }).then(function (result) {
-      button.disabled = false;
       if (!result.ok) {
         show(el("reserve-message"), "bad", "预约被拒绝：" + result.body.error.message);
         return;
@@ -192,14 +201,16 @@
         "」；已发送预约成功通知。");
       loadSeats();
     }).catch(function () {
-      button.disabled = false;
       show(el("reserve-message"), "bad", "预约请求失败，请检查网络后重试");
+    }).finally(function () {
+      reserving = false;
+      renderSelected();
     });
   }
   el("btn-query").addEventListener("click", loadSeats);
   if (el("btn-reserve")) { el("btn-reserve").addEventListener("click", reserve); }
-  ["f-date", "f-start", "f-end"].forEach(function (id) {
-    el(id).addEventListener("change", function () { selected = null; loadSeats(); });
+  ["f-building", "f-room", "f-zone", "f-date", "f-start", "f-end", "f-type", "f-only"].forEach(function (id) {
+    el(id).addEventListener("change", loadSeats);
   });
   loadSeats();
 })();

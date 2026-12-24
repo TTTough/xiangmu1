@@ -626,7 +626,9 @@ def query_seats(filters: dict) -> list[dict]:
     slot_checked = bool(slot_start and slot_end)
     output: list[dict] = []
     for row in rows:
-        seat_enabled = row["status"] != "停用" and bool(row["is_bookable"])
+        seat_enabled = (
+            row["room_status"] == "开放" and row["status"] != "停用" and bool(row["is_bookable"])
+        )
         open_from = parse_hm(row["open_from"])
         open_to = parse_hm(row["open_to"])
         reservations = reservations_by_seat.get(int(row["id"]), [])
@@ -640,7 +642,6 @@ def query_seats(filters: dict) -> list[dict]:
             end = parse_hm(slot_end)
             available_for_slot = (
                 seat_enabled
-                and row["room_status"] == "开放"
                 and open_from <= start < end <= open_to
                 and not any(
                     parse_hm(item["start_time"]) < end
@@ -648,13 +649,12 @@ def query_seats(filters: dict) -> list[dict]:
                     for item in reservations
                 )
             )
-            if available_for_slot is None:
-                available_for_slot = False
-
         if filters.get("only_available"):
             if slot_checked and not available_for_slot:
                 continue
-            if not slot_checked and not (seat_enabled and row["status"] == "空闲"):
+            if not slot_checked and filters.get("date") and not available_slots:
+                continue
+            if not filters.get("date") and not (seat_enabled and row["status"] == "空闲"):
                 continue
 
         output.append(
